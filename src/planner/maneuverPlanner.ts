@@ -10,6 +10,10 @@ import {
   type Vector3
 } from "../math/vector3.js";
 import type { KinematicState } from "../types/kinematics.js";
+import {
+  solveLambertTransfer,
+  type LambertSolverOptions
+} from "./lambertSolver.js";
 
 export interface BurnNode {
   name: string;
@@ -18,12 +22,27 @@ export interface BurnNode {
   deltaVMagnitude: number;
 }
 
+export interface BurnPlan {
+  burns: readonly BurnNode[];
+}
+
 export interface HohmannTransferPlan {
   strategy: "hohmann-coplanar";
   centralBodyId: BodyId;
   transferTimeSeconds: number;
   requiredPhaseAngleRadians: number;
   totalDeltaV: number;
+  burns: [BurnNode, BurnNode];
+}
+
+export interface LambertTransferPlan {
+  strategy: "lambert-universal-variable";
+  centralBodyId: BodyId;
+  transferTimeSeconds: number;
+  totalDeltaV: number;
+  solverIterations: number;
+  timeOfFlightResidualSeconds: number;
+  transferAngleRadians: number;
   burns: [BurnNode, BurnNode];
 }
 
@@ -40,6 +59,17 @@ export interface HohmannTransferFromAbsoluteInput {
   centralBodyState: KinematicState;
   departureAbsoluteState: KinematicState;
   targetAbsoluteState: KinematicState;
+}
+
+export interface LambertTransferFromAbsoluteInput {
+  centralBodyId: BodyId;
+  startTime: number;
+  transferTimeSeconds: number;
+  centralBodyDepartureState: KinematicState;
+  centralBodyArrivalState?: KinematicState;
+  departureAbsoluteState: KinematicState;
+  targetArrivalAbsoluteState: KinematicState;
+  solver?: LambertSolverOptions;
 }
 
 export interface BurnCommandConfig {
@@ -134,6 +164,55 @@ export function planHohmannTransferFromAbsoluteStates(
   );
 }
 
+export function planLambertTransferFromAbsoluteStates(
+  input: LambertTransferFromAbsoluteInput,
+  centralMu: number
+): LambertTransferPlan {
+  if (input.transferTimeSeconds <= 0) {
+    throw new Error("transferTimeSeconds must be positive");
+  }
+
+  const departureRelative = toRelativeState(input.departureAbsoluteState, input.centralBodyDepartureState);
+  const arrivalCentralState = input.centralBodyArrivalState ?? input.centralBodyDepartureState;
+  const arrivalRelative = toRelativeState(input.targetArrivalAbsoluteState, arrivalCentralState);
+
+  const solution = solveLambertTransfer(
+    departureRelative.position,
+    arrivalRelative.position,
+    input.transferTimeSeconds,
+    centralMu,
+    input.solver
+  );
+
+  const departureDeltaV = subtract(solution.departureVelocity, departureRelative.velocity);
+  const arrivalDeltaV = subtract(arrivalRelative.velocity, solution.arrivalVelocity);
+
+  const departureBurn: BurnNode = {
+    name: "lambert-departure",
+    ttSecondsSinceJ2000: input.startTime,
+    deltaVInertial: departureDeltaV,
+    deltaVMagnitude: magnitude(departureDeltaV)
+  };
+
+  const arrivalBurn: BurnNode = {
+    name: "lambert-arrival-match",
+    ttSecondsSinceJ2000: input.startTime + input.transferTimeSeconds,
+    deltaVInertial: arrivalDeltaV,
+    deltaVMagnitude: magnitude(arrivalDeltaV)
+  };
+
+  return {
+    strategy: "lambert-universal-variable",
+    centralBodyId: input.centralBodyId,
+    transferTimeSeconds: input.transferTimeSeconds,
+    totalDeltaV: departureBurn.deltaVMagnitude + arrivalBurn.deltaVMagnitude,
+    solverIterations: solution.iterations,
+    timeOfFlightResidualSeconds: solution.timeOfFlightResidualSeconds,
+    transferAngleRadians: solution.transferAngleRadians,
+    burns: [departureBurn, arrivalBurn]
+  };
+}
+
 function burnDurationFromTsiolkovsky(
   deltaV: number,
   thrustNewtons: number,
@@ -152,8 +231,8 @@ function burnDurationFromTsiolkovsky(
   return { durationSeconds, finalMass };
 }
 
-export function convertBurnPlanToPropulsionCommands(
-  plan: HohmannTransferPlan,
+export function convertBurnNodesToPropulsionCommands(
+  burns: readonly BurnNode[],
   config: BurnCommandConfig
 ): PropulsionCommand[] {
   if (config.thrustNewtons <= 0) {
@@ -168,7 +247,7 @@ export function convertBurnPlanToPropulsionCommands(
 
   let currentMass = config.initialMassKilograms;
 
-  return plan.burns.map((burn) => {
+  return burns.map((burn) => {
     const burnAnalysis = burnDurationFromTsiolkovsky(
       burn.deltaVMagnitude,
       config.thrustNewtons,
@@ -193,4 +272,11 @@ export function convertBurnPlanToPropulsionCommands(
       directionInertial: direction
     };
   });
+}
+
+export function convertBurnPlanToPropulsionCommands(
+  plan: BurnPlan,
+  config: BurnCommandConfig
+): PropulsionCommand[] {
+  return convertBurnNodesToPropulsionCommands(plan.burns, config);
 }

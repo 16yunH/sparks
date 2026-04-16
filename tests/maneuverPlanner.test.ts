@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { CELESTIAL_BODIES } from "../src/constants/planetaryConstants.js";
 import {
   convertBurnPlanToPropulsionCommands,
-  planHohmannTransfer
+  planHohmannTransfer,
+  planLambertTransferFromAbsoluteStates
 } from "../src/planner/maneuverPlanner.js";
 
 describe("maneuver planner", () => {
@@ -71,5 +72,48 @@ describe("maneuver planner", () => {
     expect(commands[0].endTime).toBeGreaterThan(10);
     expect(commands[0].directionInertial.x).toBeCloseTo(1, 10);
     expect(commands[1].directionInertial.y).toBeCloseTo(1, 10);
+  });
+
+  it("builds a Lambert-based two-burn plan from absolute states", () => {
+    const rEarth = 149_597_870_700;
+    const rMars = 227_939_200_000;
+    const muSun = CELESTIAL_BODIES.sun.mu;
+    const earthCircularVelocity = Math.sqrt(muSun / rEarth);
+    const marsCircularVelocity = Math.sqrt(muSun / rMars);
+
+    const transferDays = 260;
+    const transferSeconds = transferDays * 86400;
+
+    const plan = planLambertTransferFromAbsoluteStates(
+      {
+        centralBodyId: "sun",
+        startTime: 0,
+        transferTimeSeconds: transferSeconds,
+        centralBodyDepartureState: {
+          position: { x: 0, y: 0, z: 0 },
+          velocity: { x: 0, y: 0, z: 0 }
+        },
+        centralBodyArrivalState: {
+          position: { x: 0, y: 0, z: 0 },
+          velocity: { x: 0, y: 0, z: 0 }
+        },
+        departureAbsoluteState: {
+          position: { x: rEarth, y: 0, z: 0 },
+          velocity: { x: 0, y: earthCircularVelocity, z: 0 }
+        },
+        targetArrivalAbsoluteState: {
+          position: { x: 0, y: rMars, z: 0 },
+          velocity: { x: -marsCircularVelocity, y: 0, z: 0 }
+        }
+      },
+      muSun
+    );
+
+    expect(plan.strategy).toBe("lambert-universal-variable");
+    expect(plan.burns).toHaveLength(2);
+    expect(plan.transferTimeSeconds).toBe(transferSeconds);
+    expect(plan.totalDeltaV).toBeGreaterThan(1000);
+    expect(plan.totalDeltaV).toBeLessThan(60_000);
+    expect(Math.abs(plan.timeOfFlightResidualSeconds)).toBeLessThan(1e-2);
   });
 });

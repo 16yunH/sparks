@@ -10,9 +10,9 @@ This repository starts the implementation of a high-fidelity solar-system spacec
 - Real ephemeris data pipeline (Horizons online provider + SPICE table provider + analytical fallback)
 - N-body gravity + optional thrust command model
 - Adaptive Dormand-Prince 5(4) integrator
-- Maneuver planner (coplanar Hohmann transfer and burn-command generation)
+- Maneuver planner (coplanar Hohmann + Lambert universal-variable transfer)
 - Real-time trajectory predictor API
-- Web visualization shell with timeline/warp/control panel
+- Web visualization shell (Three.js 3D view, timeline/warp/control panel)
 
 ## Quick start
 
@@ -21,6 +21,7 @@ npm install
 npm test
 npm run example
 npm run example:ephemeris
+npm run spice:preprocess
 npm run web:dev
 ```
 
@@ -28,8 +29,10 @@ npm run web:dev
 
 - `npm run ephemeris:fetch -- --utc=2026-04-16T00:00:00Z --bodies=earth,mars,jupiter`
 	- Fetch a real-state snapshot from JPL Horizons into `data/ephemeris/horizons/`.
+- `npm run spice:preprocess`
+	- Run offline SPICE-kernel preprocessing and emit `data/ephemeris/spice/generated-spice-table.json`.
 - `npm run web:dev`
-	- Launch the web shell (timeline, warp, manual burn, Earth-Mars maneuver planning).
+	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning).
 - `npm run web:build`
 	- Produce static web artifacts into `dist-web/`.
 
@@ -38,6 +41,7 @@ npm run web:dev
 - Horizons provider: pulls real vectors from JPL API when network is available.
 - SPICE table provider: consumes pre-exported state tables (sample in `data/ephemeris/spice/`).
 - Ephemeris pipeline resolves bodies by priority order and falls back safely.
+- SPICE offline preprocess workflow is under `tools/ephemeris/spice/`.
 
 ## Notes
 

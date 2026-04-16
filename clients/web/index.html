@@ -52,7 +52,18 @@
         </div>
 
         <div class="control-group">
-          <button id="planEarthMarsButton" type="button">规划地火 Hohmann 机动</button>
+          <label for="lambertDays">Lambert 转移天数</label>
+          <input id="lambertDays" type="range" min="120" max="380" step="1" value="260" />
+          <div class="inline-values">
+            <span id="lambertDaysValue">260 d</span>
+            <span id="lambertDirectionValue">prograde</span>
+          </div>
+          <label>
+            <input id="lambertRetrograde" type="checkbox" />
+            使用逆行 Lambert 解
+          </label>
+          <button id="planLambertButton" type="button">规划地火 Lambert 机动</button>
+          <button id="planEarthMarsButton" type="button" class="secondary">规划地火 Hohmann 机动</button>
           <button id="clearPlanButton" type="button" class="secondary">清空计划机动</button>
           <div id="planStatus" class="status-line">暂无计划机动</div>
         </div>

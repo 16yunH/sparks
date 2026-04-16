@@ -10,9 +10,13 @@
     "example": "tsx examples/basicMission.ts",
     "example:ephemeris": "tsx examples/ephemerisPipeline.ts",
     "ephemeris:fetch": "tsx tools/ephemeris/fetchHorizonsSnapshot.ts",
+    "spice:preprocess": "python3 tools/ephemeris/spice/preprocess_spice.py --config tools/ephemeris/spice/config.example.json --output data/ephemeris/spice/generated-spice-table.json",
     "web:dev": "vite --config clients/web/vite.config.ts",
     "web:build": "vite build --config clients/web/vite.config.ts",
     "web:preview": "vite preview --config clients/web/vite.config.ts"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

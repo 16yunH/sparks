@@ -3,3 +3,4 @@ dist/
 coverage/
 dist-web/
 data/ephemeris/horizons/
+data/ephemeris/spice/generated-*.json

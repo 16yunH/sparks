@@ -1,4 +1,9 @@
-import { CELESTIAL_BODIES } from "../../../src/constants/planetaryConstants.js";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import {
+  ASTRONOMICAL_UNIT_METERS,
+  CELESTIAL_BODIES
+} from "../../../src/constants/planetaryConstants.js";
 import { SolarSystemSimulator } from "../../../src/dynamics/simulator.js";
 import type {
   PropulsionCommand,
@@ -6,10 +11,11 @@ import type {
   TrajectoryPoint
 } from "../../../src/dynamics/types.js";
 import { getBodyStateAtTt } from "../../../src/ephemeris/planetEphemeris.js";
-import { magnitude } from "../../../src/math/vector3.js";
+import { magnitude, normalize } from "../../../src/math/vector3.js";
 import {
   convertBurnPlanToPropulsionCommands,
-  planHohmannTransferFromAbsoluteStates
+  planHohmannTransferFromAbsoluteStates,
+  planLambertTransferFromAbsoluteStates
 } from "../../../src/planner/maneuverPlanner.js";
 import { TrajectoryPredictor } from "../../../src/predictor/trajectoryPredictor.js";
 import {
@@ -17,13 +23,9 @@ import {
   utcDateToTtSecondsSinceJ2000
 } from "../../../src/time/timeScales.js";
 
-const ASTRONOMICAL_UNIT_METERS = 149_597_870_700;
+const SCENE_UNITS_PER_AU = 120;
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d");
-if (!ctx) {
-  throw new Error("Unable to initialize 2D drawing context");
-}
 
 const playPauseButton = document.getElementById("playPauseButton") as HTMLButtonElement;
 const jumpEpochButton = document.getElementById("jumpEpochButton") as HTMLButtonElement;
@@ -31,6 +33,7 @@ const epochInput = document.getElementById("epochInput") as HTMLInputElement;
 const warpSelect = document.getElementById("warpSelect") as HTMLSelectElement;
 const telemetry = document.getElementById("telemetry") as HTMLDivElement;
 const planEarthMarsButton = document.getElementById("planEarthMarsButton") as HTMLButtonElement;
+const planLambertButton = document.getElementById("planLambertButton") as HTMLButtonElement;
 const clearPlanButton = document.getElementById("clearPlanButton") as HTMLButtonElement;
 const planStatus = document.getElementById("planStatus") as HTMLDivElement;
 const manualBurnEnabled = document.getElementById("manualBurnEnabled") as HTMLInputElement;
@@ -38,12 +41,17 @@ const manualAccel = document.getElementById("manualAccel") as HTMLInputElement;
 const manualAngle = document.getElementById("manualAngle") as HTMLInputElement;
 const manualAccelValue = document.getElementById("manualAccelValue") as HTMLSpanElement;
 const manualAngleValue = document.getElementById("manualAngleValue") as HTMLSpanElement;
+const lambertDays = document.getElementById("lambertDays") as HTMLInputElement;
+const lambertDaysValue = document.getElementById("lambertDaysValue") as HTMLSpanElement;
+const lambertRetrograde = document.getElementById("lambertRetrograde") as HTMLInputElement;
+const lambertDirectionValue = document.getElementById("lambertDirectionValue") as HTMLSpanElement;
 
 let running = true;
 let warpFactor = Number.parseFloat(warpSelect.value);
 let plannedCommands: PropulsionCommand[] = [];
 let prediction: TrajectoryPoint[] = [];
 let predictionRefreshAt = Number.NEGATIVE_INFINITY;
+let bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
 
 const simulator = new SolarSystemSimulator({
   gravitationalBodies: ["sun", "earth", "mars"]
@@ -81,153 +89,194 @@ function toDatetimeLocalValue(date: Date): string {
   return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
 }
 
-function resizeCanvas() {
-  const ratio = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-  canvas.width = Math.max(1, Math.floor(width * ratio));
-  canvas.height = Math.max(1, Math.floor(height * ratio));
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+function toSceneScale(meters: number): number {
+  return (meters / ASTRONOMICAL_UNIT_METERS) * SCENE_UNITS_PER_AU;
 }
 
-function toCanvasPosition(positionMeters: { x: number; y: number }, scalePixelsPerAu: number) {
-  const centerX = canvas.clientWidth / 2;
-  const centerY = canvas.clientHeight / 2;
-  return {
-    x: centerX + (positionMeters.x / ASTRONOMICAL_UNIT_METERS) * scalePixelsPerAu,
-    y: centerY - (positionMeters.y / ASTRONOMICAL_UNIT_METERS) * scalePixelsPerAu
-  };
+function setMeshFromState(mesh: THREE.Object3D, statePosition: { x: number; y: number; z: number }) {
+  mesh.position.set(
+    toSceneScale(statePosition.x),
+    toSceneScale(statePosition.y),
+    toSceneScale(statePosition.z)
+  );
 }
 
-function drawBodyOrbit(sampleBody: "earth" | "mars", color: string, periodDays: number, scalePixelsPerAu: number) {
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 5000);
+camera.position.set(0, -250, 190);
 
-  const steps = 240;
-  const start = simState.ttSecondsSinceJ2000;
-  for (let step = 0; step <= steps; step += 1) {
-    const t = start + (step / steps) * periodDays * 86400;
-    const state = getBodyStateAtTt(sampleBody, t);
-    const point = toCanvasPosition(state.position, scalePixelsPerAu);
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  alpha: true
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
 
-    if (step === 0) {
-      ctx.moveTo(point.x, point.y);
-    } else {
-      ctx.lineTo(point.x, point.y);
-    }
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 10;
+controls.maxDistance = 1200;
+
+const ambient = new THREE.AmbientLight(0x8ec5ff, 0.42);
+scene.add(ambient);
+
+const sunlight = new THREE.PointLight(0xffdf95, 1.8, 0, 2);
+sunlight.position.set(0, 0, 0);
+scene.add(sunlight);
+
+function createBodyMesh(radius: number, color: number, emissive = 0x000000): THREE.Mesh {
+  const geometry = new THREE.SphereGeometry(radius, 24, 16);
+  const material = new THREE.MeshStandardMaterial({
+    color,
+    emissive,
+    metalness: 0.08,
+    roughness: 0.74
+  });
+  return new THREE.Mesh(geometry, material);
+}
+
+const sunMesh = createBodyMesh(0.85, 0xffd27b, 0xff8c29);
+const earthMesh = createBodyMesh(0.17, 0x6ba7ff);
+const marsMesh = createBodyMesh(0.14, 0xff8a57);
+const spacecraftMesh = createBodyMesh(0.075, 0x57ffd4);
+
+scene.add(sunMesh, earthMesh, marsMesh, spacecraftMesh);
+
+function createOrbitLine(color: number, opacity: number): THREE.Line {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
+  const material = new THREE.LineBasicMaterial({
+    color,
+    transparent: true,
+    opacity
+  });
+  return new THREE.Line(geometry, material);
+}
+
+const earthOrbitLine = createOrbitLine(0x7cb4ff, 0.35);
+const marsOrbitLine = createOrbitLine(0xff9a6b, 0.35);
+const predictionLine = createOrbitLine(0xf6b73c, 0.95);
+scene.add(earthOrbitLine, marsOrbitLine, predictionLine);
+
+function buildStarsCloud(): THREE.Points {
+  const starsCount = 1800;
+  const positions = new Float32Array(starsCount * 3);
+  for (let index = 0; index < starsCount; index += 1) {
+    const radius = 1000 + Math.random() * 1400;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+
+    positions[index * 3 + 0] = radius * Math.sin(phi) * Math.cos(theta);
+    positions[index * 3 + 1] = radius * Math.sin(phi) * Math.sin(theta);
+    positions[index * 3 + 2] = radius * Math.cos(phi);
   }
 
-  ctx.stroke();
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: 0xb8daf8,
+    size: 1.25,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0.68
+  });
+
+  return new THREE.Points(geometry, material);
+}
+
+scene.add(buildStarsCloud());
+
+function updateViewportSize() {
+  const width = Math.max(1, canvas.clientWidth);
+  const height = Math.max(1, canvas.clientHeight);
+  renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+}
+
+function updateOrbitLine(line: THREE.Line, bodyId: "earth" | "mars", periodDays: number) {
+  const steps = 460;
+  const positions = new Float32Array((steps + 1) * 3);
+  const anchorT = simState.ttSecondsSinceJ2000;
+
+  for (let step = 0; step <= steps; step += 1) {
+    const t = anchorT + (step / steps) * periodDays * 86400;
+    const bodyState = getBodyStateAtTt(bodyId, t);
+
+    positions[step * 3 + 0] = toSceneScale(bodyState.position.x);
+    positions[step * 3 + 1] = toSceneScale(bodyState.position.y);
+    positions[step * 3 + 2] = toSceneScale(bodyState.position.z);
+  }
+
+  line.geometry.dispose();
+  line.geometry = new THREE.BufferGeometry();
+  line.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+}
+
+function updatePredictionLine() {
+  if (prediction.length < 2) {
+    predictionLine.visible = false;
+    return;
+  }
+
+  predictionLine.visible = true;
+  const positions = new Float32Array(prediction.length * 3);
+  for (let index = 0; index < prediction.length; index += 1) {
+    const sample = prediction[index].spacecraft.position;
+    positions[index * 3 + 0] = toSceneScale(sample.x);
+    positions[index * 3 + 1] = toSceneScale(sample.y);
+    positions[index * 3 + 2] = toSceneScale(sample.z);
+  }
+
+  predictionLine.geometry.dispose();
+  predictionLine.geometry = new THREE.BufferGeometry();
+  predictionLine.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+}
+
+function refreshBodyMeshes() {
+  const sunState = getBodyStateAtTt("sun", simState.ttSecondsSinceJ2000);
+  const earthState = getBodyStateAtTt("earth", simState.ttSecondsSinceJ2000);
+  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
+
+  setMeshFromState(sunMesh, sunState.position);
+  setMeshFromState(earthMesh, earthState.position);
+  setMeshFromState(marsMesh, marsState.position);
+  setMeshFromState(spacecraftMesh, simState.spacecraft.position);
 }
 
 function rebuildPrediction() {
+  const lambertWindowSeconds = Number.parseFloat(lambertDays.value) * 86400;
+  const horizonSeconds = Math.max(60 * 86400, lambertWindowSeconds + 20 * 86400);
+
   const result = predictor.predictSync({
     initialState: simState,
     commands: plannedCommands,
-    horizonSeconds: 45 * 86400,
-    sampleIntervalSeconds: 3 * 3600
+    horizonSeconds,
+    sampleIntervalSeconds: 6 * 3600
   });
 
   prediction = result.trajectory;
   predictionRefreshAt = simState.ttSecondsSinceJ2000 + 6 * 3600;
+  updatePredictionLine();
 }
 
-function updateTelemetry() {
-  const earthState = getBodyStateAtTt("earth", simState.ttSecondsSinceJ2000);
-  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
-  const heliocentricDistanceAu = magnitude(simState.spacecraft.position) / ASTRONOMICAL_UNIT_METERS;
-  const speed = magnitude(simState.spacecraft.velocity);
-  const earthDistanceKm = magnitude({
-    x: simState.spacecraft.position.x - earthState.position.x,
-    y: simState.spacecraft.position.y - earthState.position.y,
-    z: simState.spacecraft.position.z - earthState.position.z
-  }) / 1000;
-  const marsDistanceKm = magnitude({
-    x: simState.spacecraft.position.x - marsState.position.x,
-    y: simState.spacecraft.position.y - marsState.position.y,
-    z: simState.spacecraft.position.z - marsState.position.z
-  }) / 1000;
-
-  telemetry.innerHTML = [
-    `UTC: ${ttSecondsSinceJ2000ToUtcDate(simState.ttSecondsSinceJ2000).toISOString()}`,
-    `Warp: ${warpFactor.toFixed(0)}x`,
-    `Spacecraft mass: ${simState.spacecraft.mass.toFixed(1)} kg`,
-    `Heliocentric distance: ${heliocentricDistanceAu.toFixed(5)} AU`,
-    `Speed: ${speed.toFixed(2)} m/s`,
-    `Distance to Earth: ${earthDistanceKm.toFixed(0)} km`,
-    `Distance to Mars: ${marsDistanceKm.toFixed(0)} km`,
-    `Planned burns: ${plannedCommands.length}`
-  ]
-    .map((line) => `<div>${line}</div>`)
-    .join("");
-}
-
-function drawScene() {
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-
-  const gradient = ctx.createLinearGradient(0, 0, width, height);
-  gradient.addColorStop(0, "#03111e");
-  gradient.addColorStop(1, "#0b1f30");
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, width, height);
-
-  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
-  const farthestAu = Math.max(
-    1.9,
-    magnitude(simState.spacecraft.position) / ASTRONOMICAL_UNIT_METERS,
-    magnitude(marsState.position) / ASTRONOMICAL_UNIT_METERS
-  );
-  const scalePixelsPerAu = (Math.min(width, height) * 0.42) / farthestAu;
-
-  drawBodyOrbit("earth", "rgba(95, 170, 255, 0.45)", 365.25, scalePixelsPerAu);
-  drawBodyOrbit("mars", "rgba(255, 122, 71, 0.45)", 687, scalePixelsPerAu);
-
-  if (prediction.length > 1) {
-    ctx.beginPath();
-    ctx.strokeStyle = "rgba(246, 183, 60, 0.8)";
-    ctx.lineWidth = 1.8;
-    for (let index = 0; index < prediction.length; index += 1) {
-      const point = toCanvasPosition(prediction[index].spacecraft.position, scalePixelsPerAu);
-      if (index === 0) {
-        ctx.moveTo(point.x, point.y);
-      } else {
-        ctx.lineTo(point.x, point.y);
-      }
-    }
-    ctx.stroke();
-  }
-
-  const sun = toCanvasPosition({ x: 0, y: 0 }, scalePixelsPerAu);
-  ctx.fillStyle = "#ffd37a";
-  ctx.beginPath();
-  ctx.arc(sun.x, sun.y, 7, 0, Math.PI * 2);
-  ctx.fill();
-
-  const earthPoint = toCanvasPosition(getBodyStateAtTt("earth", simState.ttSecondsSinceJ2000).position, scalePixelsPerAu);
-  const marsPoint = toCanvasPosition(marsState.position, scalePixelsPerAu);
-  const spacecraftPoint = toCanvasPosition(simState.spacecraft.position, scalePixelsPerAu);
-
-  ctx.fillStyle = "#86bfff";
-  ctx.beginPath();
-  ctx.arc(earthPoint.x, earthPoint.y, 4.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = "#ff8f57";
-  ctx.beginPath();
-  ctx.arc(marsPoint.x, marsPoint.y, 4.8, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = "#59ffd0";
-  ctx.beginPath();
-  ctx.arc(spacecraftPoint.x, spacecraftPoint.y, 3.2, 0, Math.PI * 2);
-  ctx.fill();
+function refreshBodyOrbits() {
+  updateOrbitLine(earthOrbitLine, "earth", 365.25);
+  updateOrbitLine(marsOrbitLine, "mars", 687);
+  bodyOrbitRefreshAt = simState.ttSecondsSinceJ2000 + 12 * 3600;
 }
 
 function refreshManualReadouts() {
   manualAccelValue.textContent = Number.parseFloat(manualAccel.value).toFixed(2);
   manualAngleValue.textContent = `${Math.round(Number.parseFloat(manualAngle.value))}°`;
+}
+
+function refreshLambertReadouts() {
+  const transferDays = Math.round(Number.parseFloat(lambertDays.value));
+  lambertDaysValue.textContent = `${transferDays} d`;
+  lambertDirectionValue.textContent = lambertRetrograde.checked ? "retrograde" : "prograde";
 }
 
 function buildManualBurnCommand(stepSeconds: number): PropulsionCommand[] {
@@ -260,18 +309,20 @@ function rebuildPredictionSoon() {
   predictionRefreshAt = Number.NEGATIVE_INFINITY;
 }
 
-function planEarthMarsTransfer() {
-  const sunState = getBodyStateAtTt("sun", simState.ttSecondsSinceJ2000);
-  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
+function planEarthMarsTransferHohmann() {
+  const departureTime = simState.ttSecondsSinceJ2000 + 120;
+  const spacecraftDeparture = simulator.simulateToTime(simState, departureTime, plannedCommands).spacecraft;
+  const sunState = getBodyStateAtTt("sun", departureTime);
+  const marsState = getBodyStateAtTt("mars", departureTime);
 
   const plan = planHohmannTransferFromAbsoluteStates(
     {
       centralBodyId: "sun",
-      startTime: simState.ttSecondsSinceJ2000 + 300,
+      startTime: departureTime,
       centralBodyState: sunState,
       departureAbsoluteState: {
-        position: simState.spacecraft.position,
-        velocity: simState.spacecraft.velocity
+        position: spacecraftDeparture.position,
+        velocity: spacecraftDeparture.velocity
       },
       targetAbsoluteState: marsState
     },
@@ -282,12 +333,96 @@ function planEarthMarsTransfer() {
     thrustNewtons: 90_000,
     ispSeconds: 350,
     initialMassKilograms: simState.spacecraft.mass,
-    maxBurnDurationSeconds: 1600
+    maxBurnDurationSeconds: 1800
   });
 
   plannedCommands = [...plannedCommands, ...commands].sort((a, b) => a.startTime - b.startTime);
-  planStatus.textContent = `已加入地火机动: total dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, transfer ${(plan.transferTimeSeconds / 86400).toFixed(1)} d`;
+  planStatus.textContent = `Hohmann 已加入: total dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, transfer ${(plan.transferTimeSeconds / 86400).toFixed(1)} d`;
   rebuildPredictionSoon();
+}
+
+function planEarthMarsTransferLambert() {
+  const transferDays = Number.parseFloat(lambertDays.value);
+  const transferSeconds = transferDays * 86400;
+  const departureTime = simState.ttSecondsSinceJ2000 + 120;
+  const arrivalTime = departureTime + transferSeconds;
+
+  const spacecraftDeparture = simulator.simulateToTime(simState, departureTime, plannedCommands).spacecraft;
+  const sunDeparture = getBodyStateAtTt("sun", departureTime);
+  const sunArrival = getBodyStateAtTt("sun", arrivalTime);
+  const marsArrival = getBodyStateAtTt("mars", arrivalTime);
+
+  const plan = planLambertTransferFromAbsoluteStates(
+    {
+      centralBodyId: "sun",
+      startTime: departureTime,
+      transferTimeSeconds: transferSeconds,
+      centralBodyDepartureState: sunDeparture,
+      centralBodyArrivalState: sunArrival,
+      departureAbsoluteState: {
+        position: spacecraftDeparture.position,
+        velocity: spacecraftDeparture.velocity
+      },
+      targetArrivalAbsoluteState: {
+        position: marsArrival.position,
+        velocity: marsArrival.velocity
+      },
+      solver: {
+        prograde: !lambertRetrograde.checked,
+        toleranceSeconds: 1e-4
+      }
+    },
+    CELESTIAL_BODIES.sun.mu
+  );
+
+  const commands = convertBurnPlanToPropulsionCommands(plan, {
+    thrustNewtons: 90_000,
+    ispSeconds: 350,
+    initialMassKilograms: simState.spacecraft.mass,
+    maxBurnDurationSeconds: 1800
+  });
+
+  plannedCommands = [...plannedCommands, ...commands].sort((a, b) => a.startTime - b.startTime);
+
+  planStatus.textContent = `Lambert 已加入: total dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, transfer ${(transferSeconds / 86400).toFixed(1)} d, iter ${plan.solverIterations}`;
+  rebuildPredictionSoon();
+}
+
+function updateTelemetry() {
+  const earthState = getBodyStateAtTt("earth", simState.ttSecondsSinceJ2000);
+  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
+  const heliocentricDistanceAu = magnitude(simState.spacecraft.position) / ASTRONOMICAL_UNIT_METERS;
+  const speed = magnitude(simState.spacecraft.velocity);
+
+  const toEarthKm =
+    magnitude({
+      x: simState.spacecraft.position.x - earthState.position.x,
+      y: simState.spacecraft.position.y - earthState.position.y,
+      z: simState.spacecraft.position.z - earthState.position.z
+    }) / 1000;
+
+  const toMarsKm =
+    magnitude({
+      x: simState.spacecraft.position.x - marsState.position.x,
+      y: simState.spacecraft.position.y - marsState.position.y,
+      z: simState.spacecraft.position.z - marsState.position.z
+    }) / 1000;
+
+  const prograde = normalize(simState.spacecraft.velocity);
+
+  telemetry.innerHTML = [
+    `UTC: ${ttSecondsSinceJ2000ToUtcDate(simState.ttSecondsSinceJ2000).toISOString()}`,
+    `Warp: ${warpFactor.toFixed(0)}x`,
+    `Mass: ${simState.spacecraft.mass.toFixed(1)} kg`,
+    `Heliocentric distance: ${heliocentricDistanceAu.toFixed(5)} AU`,
+    `Speed: ${speed.toFixed(2)} m/s`,
+    `Distance to Earth: ${toEarthKm.toFixed(0)} km`,
+    `Distance to Mars: ${toMarsKm.toFixed(0)} km`,
+    `Prograde vector: [${prograde.x.toFixed(3)}, ${prograde.y.toFixed(3)}, ${prograde.z.toFixed(3)}]`,
+    `Planned burns: ${plannedCommands.length}`
+  ]
+    .map((line) => `<div>${line}</div>`)
+    .join("");
 }
 
 let previousFrameTimestamp = performance.now();
@@ -309,8 +444,14 @@ function animationFrame(timestamp: number) {
     rebuildPrediction();
   }
 
-  drawScene();
+  if (simState.ttSecondsSinceJ2000 >= bodyOrbitRefreshAt) {
+    refreshBodyOrbits();
+  }
+
+  refreshBodyMeshes();
   updateTelemetry();
+  controls.update();
+  renderer.render(scene, camera);
   requestAnimationFrame(animationFrame);
 }
 
@@ -334,6 +475,7 @@ jumpEpochButton.addEventListener("click", () => {
   plannedCommands = [];
   planStatus.textContent = "已跳转时刻并重置飞行器状态";
   rebuildPredictionSoon();
+  bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
 });
 
 warpSelect.addEventListener("change", () => {
@@ -341,7 +483,11 @@ warpSelect.addEventListener("change", () => {
 });
 
 planEarthMarsButton.addEventListener("click", () => {
-  planEarthMarsTransfer();
+  planEarthMarsTransferHohmann();
+});
+
+planLambertButton.addEventListener("click", () => {
+  planEarthMarsTransferLambert();
 });
 
 clearPlanButton.addEventListener("click", () => {
@@ -353,12 +499,22 @@ clearPlanButton.addEventListener("click", () => {
 manualAccel.addEventListener("input", refreshManualReadouts);
 manualAngle.addEventListener("input", refreshManualReadouts);
 manualBurnEnabled.addEventListener("change", rebuildPredictionSoon);
+lambertDays.addEventListener("input", () => {
+  refreshLambertReadouts();
+  rebuildPredictionSoon();
+});
+lambertRetrograde.addEventListener("change", refreshLambertReadouts);
 
-window.addEventListener("resize", resizeCanvas);
+window.addEventListener("resize", () => {
+  updateViewportSize();
+});
 
 epochInput.value = toDatetimeLocalValue(ttSecondsSinceJ2000ToUtcDate(simState.ttSecondsSinceJ2000));
 refreshManualReadouts();
-resizeCanvas();
+refreshLambertReadouts();
+updateViewportSize();
+refreshBodyOrbits();
 rebuildPrediction();
+refreshBodyMeshes();
 updateTelemetry();
 requestAnimationFrame(animationFrame);

@@ -1,0 +1,26 @@
+{
+  "kernels": [
+    "/ABSOLUTE/PATH/TO/naif0012.tls",
+    "/ABSOLUTE/PATH/TO/de440s.bsp"
+  ],
+  "frame": "ECLIPJ2000",
+  "abcorr": "NONE",
+  "observer": "SUN",
+  "sampling": {
+    "startUtc": "2026-01-01T00:00:00",
+    "endUtc": "2026-12-31T00:00:00",
+    "stepSeconds": 21600
+  },
+  "bodies": {
+    "sun": "SUN",
+    "mercury": "MERCURY BARYCENTER",
+    "venus": "VENUS BARYCENTER",
+    "earth": "EARTH",
+    "moon": "MOON",
+    "mars": "MARS BARYCENTER",
+    "jupiter": "JUPITER BARYCENTER",
+    "saturn": "SATURN BARYCENTER",
+    "uranus": "URANUS BARYCENTER",
+    "neptune": "NEPTUNE BARYCENTER"
+  }
+}
