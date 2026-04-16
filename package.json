@@ -7,12 +7,18 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "example": "tsx examples/basicMission.ts"
+    "example": "tsx examples/basicMission.ts",
+    "example:ephemeris": "tsx examples/ephemerisPipeline.ts",
+    "ephemeris:fetch": "tsx tools/ephemeris/fetchHorizonsSnapshot.ts",
+    "web:dev": "vite --config clients/web/vite.config.ts",
+    "web:build": "vite build --config clients/web/vite.config.ts",
+    "web:preview": "vite preview --config clients/web/vite.config.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
+    "vite": "^5.4.11",
     "vitest": "^2.1.8"
   }
 }

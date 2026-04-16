@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sparks Solar Navigator</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <aside class="panel controls-panel">
+        <h1>Sparks Solar Navigator</h1>
+        <p class="subtitle">真实轨道力学驱动的太阳系飞行壳层（MVP）</p>
+
+        <div class="control-group">
+          <label for="epochInput">Epoch 跳转</label>
+          <input id="epochInput" type="datetime-local" />
+          <button id="jumpEpochButton" type="button">跳转到该时刻</button>
+        </div>
+
+        <div class="control-group">
+          <label for="warpSelect">时间加速</label>
+          <select id="warpSelect">
+            <option value="1">1x</option>
+            <option value="10">10x</option>
+            <option value="100" selected>100x</option>
+            <option value="1000">1000x</option>
+            <option value="10000">10000x</option>
+          </select>
+          <button id="playPauseButton" type="button">暂停</button>
+        </div>
+
+        <div class="control-group">
+          <label>
+            <input id="manualBurnEnabled" type="checkbox" />
+            手动推进
+          </label>
+          <label for="manualAccel">加速度 m/s^2</label>
+          <input id="manualAccel" type="range" min="0" max="4" step="0.05" value="0.3" />
+          <label for="manualAngle">推进方向角 度</label>
+          <input id="manualAngle" type="range" min="0" max="360" step="1" value="90" />
+          <div class="inline-values">
+            <span id="manualAccelValue">0.30</span>
+            <span id="manualAngleValue">90°</span>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <button id="planEarthMarsButton" type="button">规划地火 Hohmann 机动</button>
+          <button id="clearPlanButton" type="button" class="secondary">清空计划机动</button>
+          <div id="planStatus" class="status-line">暂无计划机动</div>
+        </div>
+
+        <div class="control-group">
+          <h2>遥测</h2>
+          <div id="telemetry"></div>
+        </div>
+      </aside>
+
+      <main class="panel viewport-panel">
+        <canvas id="viewport"></canvas>
+      </main>
+    </div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

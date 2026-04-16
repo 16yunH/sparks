@@ -1,0 +1,196 @@
+import type { BodyId } from "../constants/planetaryConstants.js";
+import { STANDARD_GRAVITY } from "../dynamics/forces.js";
+import type { PropulsionCommand } from "../dynamics/types.js";
+import {
+  dot,
+  magnitude,
+  normalize,
+  scale,
+  subtract,
+  type Vector3
+} from "../math/vector3.js";
+import type { KinematicState } from "../types/kinematics.js";
+
+export interface BurnNode {
+  name: string;
+  ttSecondsSinceJ2000: number;
+  deltaVInertial: Vector3;
+  deltaVMagnitude: number;
+}
+
+export interface HohmannTransferPlan {
+  strategy: "hohmann-coplanar";
+  centralBodyId: BodyId;
+  transferTimeSeconds: number;
+  requiredPhaseAngleRadians: number;
+  totalDeltaV: number;
+  burns: [BurnNode, BurnNode];
+}
+
+export interface HohmannTransferInput {
+  centralBodyId: BodyId;
+  startTime: number;
+  departureStateRelativeToCentral: KinematicState;
+  targetStateRelativeToCentral: KinematicState;
+}
+
+export interface HohmannTransferFromAbsoluteInput {
+  centralBodyId: BodyId;
+  startTime: number;
+  centralBodyState: KinematicState;
+  departureAbsoluteState: KinematicState;
+  targetAbsoluteState: KinematicState;
+}
+
+export interface BurnCommandConfig {
+  thrustNewtons: number;
+  ispSeconds: number;
+  initialMassKilograms: number;
+  maxBurnDurationSeconds?: number;
+}
+
+function toRelativeState(absoluteState: KinematicState, centralState: KinematicState): KinematicState {
+  return {
+    position: subtract(absoluteState.position, centralState.position),
+    velocity: subtract(absoluteState.velocity, centralState.velocity)
+  };
+}
+
+function tangentialUnitVector(state: KinematicState): Vector3 {
+  const radialUnit = normalize(state.position);
+  const radialComponentMagnitude = dot(state.velocity, radialUnit);
+  const radialVelocity = scale(radialUnit, radialComponentMagnitude);
+  const tangentialVelocity = subtract(state.velocity, radialVelocity);
+  const tangentialUnit = normalize(tangentialVelocity);
+
+  if (magnitude(tangentialUnit) === 0) {
+    throw new Error("Cannot determine tangential direction for maneuver planning");
+  }
+
+  return tangentialUnit;
+}
+
+export function planHohmannTransfer(input: HohmannTransferInput, centralMu: number): HohmannTransferPlan {
+  const r1 = magnitude(input.departureStateRelativeToCentral.position);
+  const r2 = magnitude(input.targetStateRelativeToCentral.position);
+
+  if (r1 <= 0 || r2 <= 0) {
+    throw new Error("Orbital radii must be positive");
+  }
+
+  const transferSemiMajorAxis = (r1 + r2) / 2;
+  const transferTimeSeconds = Math.PI * Math.sqrt(Math.pow(transferSemiMajorAxis, 3) / centralMu);
+
+  const vCircular1 = Math.sqrt(centralMu / r1);
+  const vCircular2 = Math.sqrt(centralMu / r2);
+  const vTransferPeriapsis = Math.sqrt(centralMu * (2 / r1 - 1 / transferSemiMajorAxis));
+  const vTransferApoapsis = Math.sqrt(centralMu * (2 / r2 - 1 / transferSemiMajorAxis));
+
+  const deltaV1 = vTransferPeriapsis - vCircular1;
+  const deltaV2 = vCircular2 - vTransferApoapsis;
+
+  const departureDirection = tangentialUnitVector(input.departureStateRelativeToCentral);
+  const targetDirection = tangentialUnitVector(input.targetStateRelativeToCentral);
+
+  const burn1: BurnNode = {
+    name: "transfer-injection",
+    ttSecondsSinceJ2000: input.startTime,
+    deltaVMagnitude: Math.abs(deltaV1),
+    deltaVInertial: scale(departureDirection, deltaV1)
+  };
+
+  const burn2: BurnNode = {
+    name: "circularization",
+    ttSecondsSinceJ2000: input.startTime + transferTimeSeconds,
+    deltaVMagnitude: Math.abs(deltaV2),
+    deltaVInertial: scale(targetDirection, deltaV2)
+  };
+
+  const targetMeanMotion = Math.sqrt(centralMu / Math.pow(r2, 3));
+  const requiredPhaseAngleRadians = Math.PI - targetMeanMotion * transferTimeSeconds;
+
+  return {
+    strategy: "hohmann-coplanar",
+    centralBodyId: input.centralBodyId,
+    transferTimeSeconds,
+    requiredPhaseAngleRadians,
+    totalDeltaV: Math.abs(deltaV1) + Math.abs(deltaV2),
+    burns: [burn1, burn2]
+  };
+}
+
+export function planHohmannTransferFromAbsoluteStates(
+  input: HohmannTransferFromAbsoluteInput,
+  centralMu: number
+): HohmannTransferPlan {
+  return planHohmannTransfer(
+    {
+      centralBodyId: input.centralBodyId,
+      startTime: input.startTime,
+      departureStateRelativeToCentral: toRelativeState(input.departureAbsoluteState, input.centralBodyState),
+      targetStateRelativeToCentral: toRelativeState(input.targetAbsoluteState, input.centralBodyState)
+    },
+    centralMu
+  );
+}
+
+function burnDurationFromTsiolkovsky(
+  deltaV: number,
+  thrustNewtons: number,
+  ispSeconds: number,
+  initialMass: number
+): { durationSeconds: number; finalMass: number } {
+  if (deltaV <= 0) {
+    return { durationSeconds: 0, finalMass: initialMass };
+  }
+
+  const massFlowRate = thrustNewtons / (ispSeconds * STANDARD_GRAVITY);
+  const finalMass = initialMass / Math.exp(deltaV / (ispSeconds * STANDARD_GRAVITY));
+  const propellantMass = Math.max(0, initialMass - finalMass);
+  const durationSeconds = propellantMass / massFlowRate;
+
+  return { durationSeconds, finalMass };
+}
+
+export function convertBurnPlanToPropulsionCommands(
+  plan: HohmannTransferPlan,
+  config: BurnCommandConfig
+): PropulsionCommand[] {
+  if (config.thrustNewtons <= 0) {
+    throw new Error("thrustNewtons must be positive");
+  }
+  if (config.ispSeconds <= 0) {
+    throw new Error("ispSeconds must be positive");
+  }
+  if (config.initialMassKilograms <= 0) {
+    throw new Error("initialMassKilograms must be positive");
+  }
+
+  let currentMass = config.initialMassKilograms;
+
+  return plan.burns.map((burn) => {
+    const burnAnalysis = burnDurationFromTsiolkovsky(
+      burn.deltaVMagnitude,
+      config.thrustNewtons,
+      config.ispSeconds,
+      currentMass
+    );
+    currentMass = burnAnalysis.finalMass;
+
+    const uncappedDuration = Math.max(1, burnAnalysis.durationSeconds);
+    const duration = config.maxBurnDurationSeconds
+      ? Math.min(config.maxBurnDurationSeconds, uncappedDuration)
+      : uncappedDuration;
+
+    const direction = normalize(burn.deltaVInertial);
+
+    return {
+      startTime: burn.ttSecondsSinceJ2000,
+      endTime: burn.ttSecondsSinceJ2000 + duration,
+      mode: "thrust" as const,
+      magnitude: config.thrustNewtons,
+      ispSeconds: config.ispSeconds,
+      directionInertial: direction
+    };
+  });
+}

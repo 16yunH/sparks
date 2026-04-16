@@ -1,3 +1,5 @@
 node_modules/
 dist/
 coverage/
+dist-web/
+data/ephemeris/horizons/
