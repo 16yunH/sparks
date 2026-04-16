@@ -13,6 +13,8 @@ This repository starts the implementation of a high-fidelity solar-system spacec
 - Maneuver planner (coplanar Hohmann + Lambert universal-variable transfer)
 - Real-time trajectory predictor API
 - Web visualization shell (Three.js 3D view, timeline/warp/control panel)
+- Maneuver node visualization and drag editing in 3D viewport
+- Trajectory prediction offloaded to Web Worker
 
 ## Quick start
 
@@ -37,7 +39,7 @@ npm run web:dev
 - `npm run spice:preprocess:strict`
 	- Require real kernels (no fallback); useful when validating scientific-fidelity data pipeline.
 - `npm run web:dev`
-	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning).
+	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning, drag-edit maneuver nodes).
 - `npm run web:build`
 	- Produce static web artifacts into `dist-web/`.
 
