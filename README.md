@@ -22,6 +22,7 @@ npm test
 npm run example
 npm run example:ephemeris
 npm run spice:preprocess
+npm run spice:preprocess:offline
 npm run web:dev
 ```
 
@@ -31,6 +32,10 @@ npm run web:dev
 	- Fetch a real-state snapshot from JPL Horizons into `data/ephemeris/horizons/`.
 - `npm run spice:preprocess`
 	- Run offline SPICE-kernel preprocessing and emit `data/ephemeris/spice/generated-spice-table.json` (auto-downloads missing kernels; if NAIF is unreachable, falls back to sample table with explicit metadata).
+- `npm run spice:preprocess:offline`
+	- Skip kernel downloads and immediately generate output from fallback sample (fast path for restricted networks).
+- `npm run spice:preprocess:strict`
+	- Require real kernels (no fallback); useful when validating scientific-fidelity data pipeline.
 - `npm run web:dev`
 	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning).
 - `npm run web:build`
@@ -48,3 +53,4 @@ npm run web:dev
 - Physics units are SI (meters, seconds, kilograms, Newtons).
 - This is an implementation slice that now includes real-data pipeline interfaces.
 - In restricted-network environments, Horizons requests can fail and the fallback source will be used.
+- Web bundle is split into runtime and vendor chunks to improve initial load behavior.

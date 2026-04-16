@@ -11,6 +11,8 @@
     "example:ephemeris": "tsx examples/ephemerisPipeline.ts",
     "ephemeris:fetch": "tsx tools/ephemeris/fetchHorizonsSnapshot.ts",
     "spice:preprocess": "python3 tools/ephemeris/spice/preprocess_spice.py --config tools/ephemeris/spice/config.example.json --output data/ephemeris/spice/generated-spice-table.json --download-missing --fallback-sample data/ephemeris/spice/sample-spice-table.json",
+    "spice:preprocess:offline": "python3 tools/ephemeris/spice/preprocess_spice.py --config tools/ephemeris/spice/config.example.json --output data/ephemeris/spice/generated-spice-table.json --fallback-sample data/ephemeris/spice/sample-spice-table.json",
+    "spice:preprocess:strict": "python3 tools/ephemeris/spice/preprocess_spice.py --config tools/ephemeris/spice/config.example.json --output data/ephemeris/spice/generated-spice-table.json --download-missing",
     "web:dev": "vite --config clients/web/vite.config.ts",
     "web:build": "vite build --config clients/web/vite.config.ts",
     "web:preview": "vite preview --config clients/web/vite.config.ts"

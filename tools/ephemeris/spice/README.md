@@ -38,6 +38,13 @@ This command uses `--download-missing`, so missing kernels will be downloaded au
 
 If the network cannot reach NAIF, it falls back to `data/ephemeris/spice/sample-spice-table.json` and still generates output, with fallback metadata embedded in the output JSON.
 
+Alternative commands:
+
+- `npm run spice:preprocess:offline`
+	- Skips download attempts and directly uses fallback sample.
+- `npm run spice:preprocess:strict`
+	- Fails if real kernels are missing (no fallback).
+
 Output file:
 
 - `data/ephemeris/spice/generated-spice-table.json`
