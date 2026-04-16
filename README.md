@@ -30,7 +30,7 @@ npm run web:dev
 - `npm run ephemeris:fetch -- --utc=2026-04-16T00:00:00Z --bodies=earth,mars,jupiter`
 	- Fetch a real-state snapshot from JPL Horizons into `data/ephemeris/horizons/`.
 - `npm run spice:preprocess`
-	- Run offline SPICE-kernel preprocessing and emit `data/ephemeris/spice/generated-spice-table.json`.
+	- Run offline SPICE-kernel preprocessing and emit `data/ephemeris/spice/generated-spice-table.json` (auto-downloads missing kernels; if NAIF is unreachable, falls back to sample table with explicit metadata).
 - `npm run web:dev`
 	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning).
 - `npm run web:build`

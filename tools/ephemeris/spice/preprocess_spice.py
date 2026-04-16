@@ -16,6 +16,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
 
 
 try:
@@ -36,6 +38,7 @@ class SamplingConfig:
 @dataclass
 class SpiceConfig:
     kernels: List[str]
+    kernel_urls: Dict[str, str]
     frame: str
     abcorr: str
     observer: str
@@ -49,6 +52,10 @@ def read_config(config_path: Path) -> SpiceConfig:
     kernels = data.get("kernels")
     if not isinstance(kernels, list) or not kernels:
         raise ValueError("config.kernels must be a non-empty array")
+
+    kernel_urls_raw = data.get("kernelUrls", {})
+    if not isinstance(kernel_urls_raw, dict):
+        raise ValueError("config.kernelUrls must be an object when present")
 
     sampling_raw = data.get("sampling")
     if not isinstance(sampling_raw, dict):
@@ -72,6 +79,7 @@ def read_config(config_path: Path) -> SpiceConfig:
 
     return SpiceConfig(
         kernels=[str(item) for item in kernels],
+        kernel_urls={str(k): str(v) for k, v in kernel_urls_raw.items()},
         frame=str(data.get("frame", "ECLIPJ2000")),
         abcorr=str(data.get("abcorr", "NONE")),
         observer=str(data.get("observer", "SUN")),
@@ -80,12 +88,81 @@ def read_config(config_path: Path) -> SpiceConfig:
     )
 
 
-def sample_spice_states(config: SpiceConfig) -> dict:
-    kernel_paths = [str(Path(path).expanduser().resolve()) for path in config.kernels]
+def _resolve_kernel_path(raw_path: str) -> Path:
+    return Path(raw_path).expanduser().resolve()
 
-    missing = [path for path in kernel_paths if not Path(path).exists()]
-    if missing:
-        raise FileNotFoundError(f"Kernel files not found: {missing}")
+
+def _download_missing_kernels(
+    missing_kernels: List[tuple[str, Path]],
+    kernel_urls: Dict[str, str],
+) -> None:
+    if not missing_kernels:
+        return
+
+    normalized_urls: Dict[str, str] = {}
+    for key, value in kernel_urls.items():
+        normalized_urls[key] = value
+        normalized_urls[str(_resolve_kernel_path(key))] = value
+
+    for raw_path, resolved_path in missing_kernels:
+        kernel_url = normalized_urls.get(raw_path) or normalized_urls.get(str(resolved_path))
+        if not kernel_url:
+            continue
+
+        resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading kernel: {kernel_url} -> {resolved_path}")
+
+        try:
+            with urlopen(kernel_url, timeout=20) as response, resolved_path.open("wb") as output_handle:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output_handle.write(chunk)
+        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            if resolved_path.exists():
+                resolved_path.unlink()
+            print(f"Warning: failed to download kernel {kernel_url}: {exc}")
+
+
+def _build_missing_kernels_error(
+    config_path: Path,
+    missing_kernels: List[Path],
+) -> FileNotFoundError:
+    lines = ["Kernel files not found:"]
+    lines.extend(f"- {path}" for path in missing_kernels)
+    lines.extend(
+        [
+            "",
+            f"Config file: {config_path}",
+            "",
+            "How to fix:",
+            "1) Put kernels at these paths, or edit config.kernels.",
+            "2) Keep/define config.kernelUrls and run with --download-missing.",
+            "3) Recommended kernel URLs:",
+            "   - https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/naif0012.tls",
+            "   - https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp",
+        ]
+    )
+    return FileNotFoundError("\n".join(lines))
+
+
+def sample_spice_states(
+    config: SpiceConfig,
+    *,
+    config_path: Path,
+    download_missing: bool,
+) -> dict:
+    kernel_pairs = [(raw_path, _resolve_kernel_path(raw_path)) for raw_path in config.kernels]
+    kernel_paths = [str(path) for _, path in kernel_pairs]
+
+    missing_pairs = [(raw_path, path) for raw_path, path in kernel_pairs if not path.exists()]
+    if missing_pairs and download_missing:
+        _download_missing_kernels(missing_pairs, config.kernel_urls)
+        missing_pairs = [(raw_path, path) for raw_path, path in kernel_pairs if not path.exists()]
+
+    if missing_pairs:
+        raise _build_missing_kernels_error(config_path, [path for _, path in missing_pairs])
 
     for kernel_path in kernel_paths:
         spice.furnsh(kernel_path)
@@ -137,8 +214,23 @@ def sample_spice_states(config: SpiceConfig) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Offline SPICE kernel preprocessor")
-    parser.add_argument("--config", required=True, help="Path to preprocess config JSON")
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to preprocess config JSON",
+    )
     parser.add_argument("--output", required=True, help="Output JSON table path")
+    parser.add_argument(
+        "--fallback-sample",
+        required=False,
+        help="Fallback JSON table path used when kernels are unavailable",
+    )
+    parser.add_argument(
+        "--download-missing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Download missing kernels when URLs are provided in config.kernelUrls",
+    )
 
     args = parser.parse_args()
     config_path = Path(args.config).expanduser().resolve()
@@ -148,7 +240,34 @@ def main() -> None:
         raise FileNotFoundError(f"Config file not found: {config_path}")
 
     config = read_config(config_path)
-    table = sample_spice_states(config)
+    try:
+        table = sample_spice_states(
+            config,
+            config_path=config_path,
+            download_missing=args.download_missing,
+        )
+    except FileNotFoundError as kernel_error:
+        if not args.fallback_sample:
+            raise
+
+        fallback_path = Path(args.fallback_sample).expanduser().resolve()
+        if not fallback_path.exists():
+            raise FileNotFoundError(
+                f"Fallback sample not found: {fallback_path}"
+            ) from kernel_error
+
+        print(f"Warning: {kernel_error}")
+        print(f"Using fallback sample table: {fallback_path}")
+
+        table = json.loads(fallback_path.read_text(encoding="utf-8"))
+        metadata = table.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+            table["metadata"] = metadata
+
+        metadata["source"] = "spice-fallback-sample"
+        metadata["fallbackPath"] = str(fallback_path)
+        metadata["fallbackReason"] = "SPICE kernels unavailable in current environment"
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(f"{json.dumps(table, indent=2)}\n", encoding="utf-8")

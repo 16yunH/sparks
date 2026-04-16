@@ -1,8 +1,12 @@
 {
   "kernels": [
-    "/ABSOLUTE/PATH/TO/naif0012.tls",
-    "/ABSOLUTE/PATH/TO/de440s.bsp"
+    "data/ephemeris/spice/kernels/naif0012.tls",
+    "data/ephemeris/spice/kernels/de440s.bsp"
   ],
+  "kernelUrls": {
+    "data/ephemeris/spice/kernels/naif0012.tls": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/naif0012.tls",
+    "data/ephemeris/spice/kernels/de440s.bsp": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp"
+  },
   "frame": "ECLIPJ2000",
   "abcorr": "NONE",
   "observer": "SUN",
