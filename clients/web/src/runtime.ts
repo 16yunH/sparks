@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   ASTRONOMICAL_UNIT_METERS,
-  CELESTIAL_BODIES
+  CELESTIAL_BODIES,
+  type BodyId
 } from "../../../src/constants/planetaryConstants.js";
 import { SolarSystemSimulator } from "../../../src/dynamics/simulator.js";
 import type {
@@ -13,7 +14,7 @@ import type {
 import { getBodyStateAtTt } from "../../../src/ephemeris/planetEphemeris.js";
 import { magnitude, normalize, type Vector3 } from "../../../src/math/vector3.js";
 import {
-  convertBurnPlanToPropulsionCommands,
+  convertBurnPlanToImpulsiveCommands,
   planHohmannTransferFromAbsoluteStates,
   planLambertTransferFromAbsoluteStates
 } from "../../../src/planner/maneuverPlanner.js";
@@ -23,12 +24,24 @@ import {
 } from "../../../src/time/timeScales.js";
 
 const SCENE_UNITS_PER_AU = 120;
-const MIN_NODE_THRUST = 1000;
-const MAX_NODE_THRUST = 250000;
+const MIN_NODE_DELTA_V = 5;
+const MAX_NODE_DELTA_V = 25000;
 const TIME_DRAG_SECONDS_PER_PIXEL = 240;
 const VECTOR_YAW_RADIANS_PER_PIXEL = 0.006;
 const VECTOR_Z_PER_PIXEL = 0.003;
-const THRUST_PER_PIXEL = 320;
+const DELTA_V_PER_PIXEL = 12;
+const MIN_SPACECRAFT_VISUAL_OFFSET = 1.4;
+
+const PLANET_RENDER_CONFIG: Array<{ id: BodyId; radius: number; color: number }> = [
+  { id: "mercury", radius: 0.64, color: 0xc7b08d },
+  { id: "venus", radius: 0.78, color: 0xd9b972 },
+  { id: "earth", radius: 0.84, color: 0x6ba7ff },
+  { id: "mars", radius: 0.72, color: 0xff8a57 },
+  { id: "jupiter", radius: 1.36, color: 0xdcb17f },
+  { id: "saturn", radius: 1.22, color: 0xd7c99f },
+  { id: "uranus", radius: 1.02, color: 0x8ce5f3 },
+  { id: "neptune", radius: 1.0, color: 0x6b8dff }
+];
 
 interface WorkerPredictRequest {
   type: "predict";
@@ -60,7 +73,6 @@ interface ManeuverNode {
   label: string;
   source: ManeuverSource;
   startTime: number;
-  durationSeconds: number;
   magnitude: number;
   ispSeconds: number;
   directionInertial: Vector3;
@@ -257,23 +269,35 @@ const sunlight = new THREE.PointLight(0xffdf95, 1.8, 0, 2);
 sunlight.position.set(0, 0, 0);
 scene.add(sunlight);
 
-function createBodyMesh(radius: number, color: number, emissive = 0x000000): THREE.Mesh {
+function createBodyMesh(
+  radius: number,
+  color: number,
+  emissive = 0x000000,
+  unlit = false
+): THREE.Mesh {
   const geometry = new THREE.SphereGeometry(radius, 24, 16);
-  const material = new THREE.MeshStandardMaterial({
-    color,
-    emissive,
-    metalness: 0.08,
-    roughness: 0.74
-  });
+  const material = unlit
+    ? new THREE.MeshBasicMaterial({ color })
+    : new THREE.MeshStandardMaterial({
+        color,
+        emissive,
+        metalness: 0.08,
+        roughness: 0.74
+      });
   return new THREE.Mesh(geometry, material);
 }
 
 const sunMesh = createBodyMesh(0.85, 0xffd27b, 0xff8c29);
-const earthMesh = createBodyMesh(0.17, 0x6ba7ff);
-const marsMesh = createBodyMesh(0.14, 0xff8a57);
-const spacecraftMesh = createBodyMesh(0.075, 0x57ffd4);
+const spacecraftMesh = createBodyMesh(0.62, 0x57ffd4, 0x57ffd4, true);
 
-scene.add(sunMesh, earthMesh, marsMesh, spacecraftMesh);
+const planetMeshes = new Map<BodyId, THREE.Mesh>();
+for (const config of PLANET_RENDER_CONFIG) {
+  const mesh = createBodyMesh(config.radius, config.color, 0x000000, true);
+  planetMeshes.set(config.id, mesh);
+  scene.add(mesh);
+}
+
+scene.add(sunMesh, spacecraftMesh);
 
 function createOrbitLine(color: number, opacity: number): THREE.Line {
   const geometry = new THREE.BufferGeometry();
@@ -375,15 +399,46 @@ function updatePredictionLine() {
   predictionLine.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 }
 
+function toSceneVector(position: Vector3): THREE.Vector3 {
+  return new THREE.Vector3(
+    toSceneScale(position.x),
+    toSceneScale(position.y),
+    toSceneScale(position.z)
+  );
+}
+
+function getVisibleSpacecraftPosition(
+  spacecraftPosition: Vector3,
+  earthPosition: Vector3
+): THREE.Vector3 {
+  const spacecraftScene = toSceneVector(spacecraftPosition);
+  const earthScene = toSceneVector(earthPosition);
+
+  const delta = spacecraftScene.clone().sub(earthScene);
+  if (delta.length() >= MIN_SPACECRAFT_VISUAL_OFFSET) {
+    return spacecraftScene;
+  }
+
+  const direction = delta.lengthSq() > 1e-12 ? delta.normalize() : new THREE.Vector3(1, 0, 0);
+  return earthScene.add(direction.multiplyScalar(MIN_SPACECRAFT_VISUAL_OFFSET));
+}
+
 function refreshBodyMeshes() {
   const sunState = getBodyStateAtTt("sun", simState.ttSecondsSinceJ2000);
   const earthState = getBodyStateAtTt("earth", simState.ttSecondsSinceJ2000);
-  const marsState = getBodyStateAtTt("mars", simState.ttSecondsSinceJ2000);
 
   setMeshFromState(sunMesh, sunState.position);
-  setMeshFromState(earthMesh, earthState.position);
-  setMeshFromState(marsMesh, marsState.position);
-  setMeshFromState(spacecraftMesh, simState.spacecraft.position);
+
+  for (const [bodyId, mesh] of planetMeshes.entries()) {
+    const bodyState = getBodyStateAtTt(bodyId, simState.ttSecondsSinceJ2000);
+    setMeshFromState(mesh, bodyState.position);
+  }
+
+  const visibleSpacecraftPosition = getVisibleSpacecraftPosition(
+    simState.spacecraft.position,
+    earthState.position
+  );
+  spacecraftMesh.position.copy(visibleSpacecraftPosition);
 }
 
 function refreshBodyOrbits() {
@@ -395,8 +450,8 @@ function refreshBodyOrbits() {
 function commandFromNode(node: ManeuverNode): PropulsionCommand {
   return {
     startTime: node.startTime,
-    endTime: node.startTime + node.durationSeconds,
-    mode: "thrust",
+    endTime: node.startTime,
+    mode: "impulse",
     magnitude: node.magnitude,
     ispSeconds: node.ispSeconds,
     directionInertial: normalizeDirection(node.directionInertial)
@@ -420,7 +475,6 @@ function createManeuverNodeFromCommand(
     label,
     source,
     startTime: command.startTime,
-    durationSeconds: command.endTime - command.startTime,
     magnitude: command.magnitude,
     ispSeconds: command.ispSeconds ?? 320,
     directionInertial: normalizeDirection(command.directionInertial),
@@ -479,10 +533,10 @@ function refreshManeuverNodeVisuals() {
 
     probeState = simulator.simulateToTime(probeState, node.startTime, plannedCommands);
     const spacecraftAtNode = probeState.spacecraft;
-    const anchorPosition = new THREE.Vector3(
-      toSceneScale(spacecraftAtNode.position.x),
-      toSceneScale(spacecraftAtNode.position.y),
-      toSceneScale(spacecraftAtNode.position.z)
+    const earthAtNode = getBodyStateAtTt("earth", node.startTime);
+    const anchorPosition = getVisibleSpacecraftPosition(
+      spacecraftAtNode.position,
+      earthAtNode.position
     );
 
     const anchor = new THREE.Mesh(
@@ -502,7 +556,7 @@ function refreshManeuverNodeVisuals() {
     };
 
     const nodeDirection = normalizeDirection(node.directionInertial);
-    const handleDistance = clamp(node.magnitude / 45000, 0.95, 3.5);
+    const handleDistance = clamp(node.magnitude / 3500, 1.1, 4.5);
     const handlePosition = new THREE.Vector3(
       anchorPosition.x + nodeDirection.x * handleDistance,
       anchorPosition.y + nodeDirection.y * handleDistance,
@@ -654,9 +708,7 @@ function buildManualBurnCommand(stepSeconds: number): PropulsionCommand[] {
 
 function pruneExpiredManeuverNodes() {
   const before = maneuverNodes.length;
-  maneuverNodes = maneuverNodes.filter(
-    (node) => node.startTime + node.durationSeconds > simState.ttSecondsSinceJ2000 - 1
-  );
+  maneuverNodes = maneuverNodes.filter((node) => node.startTime > simState.ttSecondsSinceJ2000 - 1);
 
   if (before !== maneuverNodes.length) {
     syncPlannedCommandsFromNodes();
@@ -685,15 +737,12 @@ function planEarthMarsTransferHohmann() {
     CELESTIAL_BODIES.sun.mu
   );
 
-  const commands = convertBurnPlanToPropulsionCommands(plan, {
-    thrustNewtons: 90_000,
-    ispSeconds: 350,
-    initialMassKilograms: simState.spacecraft.mass,
-    maxBurnDurationSeconds: 1800
+  const commands = convertBurnPlanToImpulsiveCommands(plan, {
+    ispSeconds: 350
   });
 
   appendManeuverNodesFromCommands(commands, "hohmann", "H");
-  planStatus.textContent = `Hohmann 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 机动节点可拖拽编辑`;
+  planStatus.textContent = `Hohmann 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 脉冲机动节点可拖拽编辑`;
 }
 
 function planEarthMarsTransferLambert() {
@@ -730,15 +779,12 @@ function planEarthMarsTransferLambert() {
     CELESTIAL_BODIES.sun.mu
   );
 
-  const commands = convertBurnPlanToPropulsionCommands(plan, {
-    thrustNewtons: 90_000,
-    ispSeconds: 350,
-    initialMassKilograms: simState.spacecraft.mass,
-    maxBurnDurationSeconds: 1800
+  const commands = convertBurnPlanToImpulsiveCommands(plan, {
+    ispSeconds: 350
   });
 
   appendManeuverNodesFromCommands(commands, "lambert", "L");
-  planStatus.textContent = `Lambert 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 可拖动节点修正时刻与方向`;
+  planStatus.textContent = `Lambert 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 脉冲节点可拖动修正时刻与方向`;
 }
 
 function updateTelemetry() {
@@ -830,7 +876,7 @@ canvas.addEventListener("pointerdown", (event) => {
   planStatus.textContent =
     dragRole === "time"
       ? `编辑 ${node.label}: 左右拖动调整点火时刻`
-      : `编辑 ${node.label}: 左右旋转方向，上下调节推力`;
+      : `编辑 ${node.label}: 左右旋转方向，上下调节脉冲 Δv`;
 });
 
 canvas.addEventListener("pointermove", (event) => {
@@ -883,12 +929,12 @@ canvas.addEventListener("pointermove", (event) => {
     });
 
     node.magnitude = clamp(
-      dragState.initialMagnitude - deltaY * THRUST_PER_PIXEL,
-      MIN_NODE_THRUST,
-      MAX_NODE_THRUST
+      dragState.initialMagnitude - deltaY * DELTA_V_PER_PIXEL,
+      MIN_NODE_DELTA_V,
+      MAX_NODE_DELTA_V
     );
 
-    planStatus.textContent = `${node.label} 推力: ${(node.magnitude / 1000).toFixed(1)} kN, 方向已更新`;
+    planStatus.textContent = `${node.label} 脉冲 Δv: ${node.magnitude.toFixed(0)} m/s, 方向已更新`;
   }
 
   syncPlannedCommandsFromNodes();

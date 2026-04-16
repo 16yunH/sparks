@@ -11,7 +11,7 @@ export interface SimulationState {
   spacecraft: SpacecraftState;
 }
 
-export type PropulsionMode = "thrust" | "acceleration";
+export type PropulsionMode = "thrust" | "acceleration" | "impulse";
 
 export interface PropulsionCommand {
   startTime: number;

@@ -68,4 +68,47 @@ describe("solar system simulator", () => {
     expect(finalSpeed).toBeGreaterThan(initialSpeed);
     expect(finalState.mass).toBeLessThan(initialState.spacecraft.mass);
   });
+
+  it("applies impulse commands without integrator failure", () => {
+    const r = ASTRONOMICAL_UNIT_METERS;
+    const circularSpeed = Math.sqrt(CELESTIAL_BODIES.sun.mu / r);
+
+    const simulator = new SolarSystemSimulator({
+      gravitationalBodies: ["sun", "earth", "mars"]
+    });
+
+    const initialState: SimulationState = {
+      ttSecondsSinceJ2000: 0,
+      spacecraft: {
+        position: { x: r, y: 0, z: 0 },
+        velocity: { x: 0, y: circularSpeed, z: 0 },
+        mass: 13_000
+      }
+    };
+
+    const commands: PropulsionCommand[] = [
+      {
+        startTime: 120,
+        endTime: 120,
+        mode: "impulse",
+        magnitude: 13_900,
+        ispSeconds: 350,
+        directionInertial: { x: 0, y: 1, z: 0 }
+      },
+      {
+        startTime: 260 * 86400,
+        endTime: 260 * 86400,
+        mode: "impulse",
+        magnitude: 5_500,
+        ispSeconds: 350,
+        directionInertial: { x: -1, y: 0, z: 0 }
+      }
+    ];
+
+    expect(() => simulator.simulateTrajectory(initialState, 300 * 86400, 7200, commands)).not.toThrow();
+
+    const postBurnState = simulator.simulateToTime(initialState, 121, commands).spacecraft;
+    expect(magnitude(postBurnState.velocity)).toBeGreaterThan(magnitude(initialState.spacecraft.velocity));
+    expect(postBurnState.mass).toBeLessThan(initialState.spacecraft.mass);
+  });
 });

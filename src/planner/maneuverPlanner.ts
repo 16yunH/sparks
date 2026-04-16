@@ -79,6 +79,10 @@ export interface BurnCommandConfig {
   maxBurnDurationSeconds?: number;
 }
 
+export interface ImpulsiveBurnCommandConfig {
+  ispSeconds?: number;
+}
+
 function toRelativeState(absoluteState: KinematicState, centralState: KinematicState): KinematicState {
   return {
     position: subtract(absoluteState.position, centralState.position),
@@ -279,4 +283,28 @@ export function convertBurnPlanToPropulsionCommands(
   config: BurnCommandConfig
 ): PropulsionCommand[] {
   return convertBurnNodesToPropulsionCommands(plan.burns, config);
+}
+
+export function convertBurnNodesToImpulsiveCommands(
+  burns: readonly BurnNode[],
+  config: ImpulsiveBurnCommandConfig = {}
+): PropulsionCommand[] {
+  return burns.map((burn) => {
+    const direction = normalize(burn.deltaVInertial);
+    return {
+      startTime: burn.ttSecondsSinceJ2000,
+      endTime: burn.ttSecondsSinceJ2000,
+      mode: "impulse" as const,
+      magnitude: burn.deltaVMagnitude,
+      ispSeconds: config.ispSeconds,
+      directionInertial: direction
+    };
+  });
+}
+
+export function convertBurnPlanToImpulsiveCommands(
+  plan: BurnPlan,
+  config: ImpulsiveBurnCommandConfig = {}
+): PropulsionCommand[] {
+  return convertBurnNodesToImpulsiveCommands(plan.burns, config);
 }

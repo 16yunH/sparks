@@ -80,6 +80,10 @@ export function computeThrustAcceleration(
     return { acceleration: ZERO_VECTOR, massFlowRate: 0 };
   }
 
+  if (activeCommand.mode === "impulse") {
+    return { acceleration: ZERO_VECTOR, massFlowRate: 0 };
+  }
+
   const direction = normalize(activeCommand.directionInertial);
   if (vectorMagnitude(direction) === 0) {
     return { acceleration: ZERO_VECTOR, massFlowRate: 0 };
