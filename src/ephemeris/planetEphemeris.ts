@@ -12,7 +12,13 @@ function degreesToRadians(degrees: number): number {
   return degrees * DEG_TO_RAD;
 }
 
-function buildPlanetElements(
+/**
+ * Build the low-order JPL planetary elements. These elements describe the
+ * primary planetary-system barycenters, matching Horizons commands 1..8 and
+ * the targets exported from the sampled SPICE pipeline. They are not planet
+ * body-center elements.
+ */
+function buildSystemElements(
   centralBodyId: BodyId,
   semiMajorAxisAu: number,
   eccentricity: number,
@@ -55,14 +61,14 @@ function buildMoonElements(
 }
 
 const ORBITAL_MODELS: Partial<Record<BodyId, OrbitalElements>> = {
-  mercury: buildPlanetElements("sun", 0.38709927, 0.20563593, 7.00497902, 252.2503235, 77.45779628, 48.33076593),
-  venus: buildPlanetElements("sun", 0.72333566, 0.00677672, 3.39467605, 181.9790995, 131.60246718, 76.67984255),
-  earth: buildPlanetElements("sun", 1.00000261, 0.01671123, -0.00001531, 100.46457166, 102.93768193, 0),
-  mars: buildPlanetElements("sun", 1.52371034, 0.0933941, 1.84969142, -4.55343205, -23.94362959, 49.55953891),
-  jupiter: buildPlanetElements("sun", 5.202887, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909),
-  saturn: buildPlanetElements("sun", 9.53667594, 0.05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448),
-  uranus: buildPlanetElements("sun", 19.18916464, 0.04725744, 0.77263783, 313.23810451, 170.9542763, 74.01692503),
-  neptune: buildPlanetElements("sun", 30.06992276, 0.00859048, 1.77004347, -55.12002969, 44.96476227, 131.78422574),
+  mercury: buildSystemElements("sun", 0.38709927, 0.20563593, 7.00497902, 252.2503235, 77.45779628, 48.33076593),
+  venus: buildSystemElements("sun", 0.72333566, 0.00677672, 3.39467605, 181.9790995, 131.60246718, 76.67984255),
+  earth: buildSystemElements("sun", 1.00000261, 0.01671123, -0.00001531, 100.46457166, 102.93768193, 0),
+  mars: buildSystemElements("sun", 1.52371034, 0.0933941, 1.84969142, -4.55343205, -23.94362959, 49.55953891),
+  jupiter: buildSystemElements("sun", 5.202887, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909),
+  saturn: buildSystemElements("sun", 9.53667594, 0.05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448),
+  uranus: buildSystemElements("sun", 19.18916464, 0.04725744, 0.77263783, 313.23810451, 170.9542763, 74.01692503),
+  neptune: buildSystemElements("sun", 30.06992276, 0.00859048, 1.77004347, -55.12002969, 44.96476227, 131.78422574),
   moon: buildMoonElements("earth", 384_400_000, 0.0549, 5.145, 125.08, 318.15, 115.3654),
   io: buildMoonElements("jupiter", 421_700_000, 0.0041, 0.036, 43.977, 84.129, 171.016),
   europa: buildMoonElements("jupiter", 671_100_000, 0.0094, 0.466, 219.106, 88.97, 347.1),

@@ -152,6 +152,10 @@ export class SpiceTableProvider implements EphemerisDataSource {
   }
 
   getBodyStateAtTtSync(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState | null {
+    if (!Number.isFinite(ttSecondsSinceJ2000)) {
+      throw new Error("SPICE table epoch must be finite TT seconds since J2000");
+    }
+
     const bodySamples = this.dataset[bodyId];
     if (!bodySamples || bodySamples.length === 0) {
       return null;

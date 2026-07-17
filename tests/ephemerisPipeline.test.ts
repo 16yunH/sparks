@@ -32,6 +32,12 @@ describe("ephemeris pipeline", () => {
     );
   });
 
+  it("rejects a body record whose requested value is undefined", () => {
+    expect(() => assertCompleteBodyRecord({ earth: undefined }, ["earth"], "test record")).toThrow(
+      /test record is missing requested body earth/i
+    );
+  });
+
   it("publishes one reference contract across built-in providers", () => {
     const analytical = new AnalyticalEphemerisProvider();
     const horizons = new HorizonsApiProvider();
@@ -184,6 +190,27 @@ describe("ephemeris pipeline", () => {
     expect(state?.position.x).toBeCloseTo(105_000, 6);
     expect(state?.position.y).toBeCloseTo(10_000, 6);
     expect(state?.velocity.y).toBeCloseTo(30_500, 6);
+  });
+
+  it("rejects non-finite SPICE query epochs instead of returning NaN states", () => {
+    const provider = new SpiceTableProvider({
+      metadata: STANDARD_SPICE_METADATA,
+      earth: [
+        {
+          ttSecondsSinceJ2000: 0,
+          positionKilometers: [100, 0, 0],
+          velocityKilometersPerSecond: [0, 30, 0]
+        },
+        {
+          ttSecondsSinceJ2000: 10,
+          positionKilometers: [110, 20, 0],
+          velocityKilometersPerSecond: [0, 31, 0]
+        }
+      ]
+    });
+
+    expect(() => provider.getBodyStateAtTtSync("earth", Number.NaN)).toThrow(/epoch must be finite/i);
+    expect(() => provider.getBodyStateAtTtSync("earth", Number.POSITIVE_INFINITY)).toThrow(/epoch must be finite/i);
   });
 
   it("adapts a fully covered SPICE table to a strict synchronous body-state provider", () => {

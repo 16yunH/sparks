@@ -1,7 +1,7 @@
 import type { ImpulseCommand, PropulsionCommand } from "../../../src/dynamics/types.js";
 import { magnitude, normalize, type Vector3 } from "../../../src/math/vector3.js";
 
-export type ManeuverSource = "hohmann" | "lambert";
+export type ManeuverSource = "lambert";
 
 export interface ManeuverNodeStyle {
   anchorColor: number;
@@ -32,10 +32,7 @@ export interface ManeuverNodeBatch {
 
 const DEFAULT_IMPULSE_ISP_SECONDS = 320;
 
-const NODE_STYLES: Record<ManeuverSource, ManeuverNodeStyle> = {
-  hohmann: { anchorColor: 0xf6b73c, handleColor: 0x57ffd4 },
-  lambert: { anchorColor: 0xff72cf, handleColor: 0x93f9ff }
-};
+const LAMBERT_NODE_STYLE: ManeuverNodeStyle = { anchorColor: 0xff72cf, handleColor: 0x93f9ff };
 
 function assertFinite(name: string, value: number): void {
   if (!Number.isFinite(value)) {
@@ -111,7 +108,6 @@ export function createManeuverNodesFromCommands(
     throw new Error("Maneuver node prefix must not be empty");
   }
 
-  const style = NODE_STYLES[options.source];
   const nodes = commands.map((command, index) => {
     assertValidImpulseCommand(command);
     const ispSeconds = command.ispSeconds ?? DEFAULT_IMPULSE_ISP_SECONDS;
@@ -123,7 +119,7 @@ export function createManeuverNodesFromCommands(
       magnitude: command.magnitude,
       ispSeconds,
       directionInertial: normalizeManeuverDirection(command.directionInertial),
-      style: { ...style }
+      style: { ...LAMBERT_NODE_STYLE }
     };
   });
 

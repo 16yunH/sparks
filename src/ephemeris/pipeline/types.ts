@@ -21,7 +21,7 @@ export function assertCompleteBodyRecord<TBodyId extends BodyId, TValue>(
   label: string
 ): asserts record is Record<TBodyId, TValue> {
   for (const bodyId of requestedBodyIds) {
-    if (!Object.hasOwn(record, bodyId)) {
+    if (!Object.hasOwn(record, bodyId) || record[bodyId] === undefined) {
       throw new Error(`${label} is missing requested body ${bodyId}`);
     }
   }
