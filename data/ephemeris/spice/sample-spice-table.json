@@ -1,58 +1,33 @@
 {
+  "metadata": {
+    "source": "spice-fallback-sample",
+    "frame": "ECLIPJ2000",
+    "observer": "SUN",
+    "timeScale": "TT",
+    "planetaryTargetType": "SYSTEM_BARYCENTER"
+  },
   "earth": [
     {
       "ttSecondsSinceJ2000": 0,
-      "positionKilometers": [
-        -26503.021,
-        144683.292,
-        0.0
-      ],
-      "velocityKilometersPerSecond": [
-        -29.787,
-        -5.456,
-        0.0
-      ]
+      "positionKilometers": [-26503021.0, 144683292.0, 0.0],
+      "velocityKilometersPerSecond": [-29.787, -5.456, 0.0]
     },
     {
       "ttSecondsSinceJ2000": 86400,
-      "positionKilometers": [
-        -29057.412,
-        144112.207,
-        8.9
-      ],
-      "velocityKilometersPerSecond": [
-        -29.608,
-        -5.981,
-        0.001
-      ]
+      "positionKilometers": [-29057412.0, 144112207.0, 8900.0],
+      "velocityKilometersPerSecond": [-29.608, -5.981, 0.001]
     }
   ],
   "mars": [
     {
       "ttSecondsSinceJ2000": 0,
-      "positionKilometers": [
-        207910.998,
-        -20131.031,
-        -5612.404
-      ],
-      "velocityKilometersPerSecond": [
-        2.646,
-        26.423,
-        0.485
-      ]
+      "positionKilometers": [207910998.0, -20131031.0, -5612404.0],
+      "velocityKilometersPerSecond": [2.646, 26.423, 0.485]
     },
     {
       "ttSecondsSinceJ2000": 86400,
-      "positionKilometers": [
-        208139.002,
-        -17847.883,
-        -5570.583
-      ],
-      "velocityKilometersPerSecond": [
-        2.520,
-        26.437,
-        0.484
-      ]
+      "positionKilometers": [208139002.0, -17847883.0, -5570583.0],
+      "velocityKilometersPerSecond": [2.52, 26.437, 0.484]
     }
   ]
 }

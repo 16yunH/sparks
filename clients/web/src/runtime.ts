@@ -1,27 +1,26 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import {
-  ASTRONOMICAL_UNIT_METERS,
-  CELESTIAL_BODIES,
-  type BodyId
-} from "../../../src/constants/planetaryConstants.js";
+import { ASTRONOMICAL_UNIT_METERS, CELESTIAL_BODIES, type BodyId } from "../../../src/constants/planetaryConstants.js";
 import { SolarSystemSimulator } from "../../../src/dynamics/simulator.js";
-import type {
-  PropulsionCommand,
-  SimulationState,
-  TrajectoryPoint
-} from "../../../src/dynamics/types.js";
+import type { PropulsionCommand, SimulationState, TrajectoryPoint } from "../../../src/dynamics/types.js";
 import { getBodyStateAtTt } from "../../../src/ephemeris/planetEphemeris.js";
-import { magnitude, normalize, type Vector3 } from "../../../src/math/vector3.js";
+import { distance, magnitude, normalize, type Vector3 } from "../../../src/math/vector3.js";
 import {
   convertBurnPlanToImpulsiveCommands,
   planHohmannTransferFromAbsoluteStates,
   planLambertTransferFromAbsoluteStates
 } from "../../../src/planner/maneuverPlanner.js";
+import { ttSecondsSinceJ2000ToUtcDate, utcDateToTtSecondsSinceJ2000 } from "../../../src/time/timeScales.js";
+import { searchClosestHohmannWindow } from "./hohmannWindow.js";
 import {
-  ttSecondsSinceJ2000ToUtcDate,
-  utcDateToTtSecondsSinceJ2000
-} from "../../../src/time/timeScales.js";
+  commandsFromManeuverNodes,
+  createManeuverNodesFromCommands,
+  normalizeManeuverDirection,
+  type ManeuverNode,
+  type ManeuverSource
+} from "./maneuverNodes.js";
+import type { WorkerPredictRequest, WorkerPredictResponse } from "./predictionProtocol.js";
+import { sampleTrajectoryAtTime } from "./trajectorySampling.js";
 
 const SCENE_UNITS_PER_AU = 120;
 const MIN_NODE_DELTA_V = 5;
@@ -31,6 +30,9 @@ const VECTOR_YAW_RADIANS_PER_PIXEL = 0.006;
 const VECTOR_Z_PER_PIXEL = 0.003;
 const DELTA_V_PER_PIXEL = 12;
 const MIN_SPACECRAFT_VISUAL_OFFSET = 1.4;
+const HOHMANN_WINDOW_SEARCH_DAYS = 900;
+const HOHMANN_WINDOW_STEP_SECONDS = 86400;
+const HOHMANN_PHASE_TOLERANCE_RADIANS = (2 * Math.PI) / 180;
 
 const PLANET_RENDER_CONFIG: Array<{ id: BodyId; radius: number; color: number }> = [
   { id: "mercury", radius: 0.64, color: 0xc7b08d },
@@ -42,45 +44,6 @@ const PLANET_RENDER_CONFIG: Array<{ id: BodyId; radius: number; color: number }>
   { id: "uranus", radius: 1.02, color: 0x8ce5f3 },
   { id: "neptune", radius: 1.0, color: 0x6b8dff }
 ];
-
-interface WorkerPredictRequest {
-  type: "predict";
-  requestId: number;
-  initialState: SimulationState;
-  commands: PropulsionCommand[];
-  horizonSeconds: number;
-  sampleIntervalSeconds: number;
-}
-
-interface WorkerPredictResult {
-  type: "result";
-  requestId: number;
-  trajectory: TrajectoryPoint[];
-}
-
-interface WorkerPredictError {
-  type: "error";
-  requestId: number;
-  error: string;
-}
-
-type WorkerPredictResponse = WorkerPredictResult | WorkerPredictError;
-
-type ManeuverSource = "hohmann" | "lambert";
-
-interface ManeuverNode {
-  id: string;
-  label: string;
-  source: ManeuverSource;
-  startTime: number;
-  magnitude: number;
-  ispSeconds: number;
-  directionInertial: Vector3;
-  style: {
-    anchorColor: number;
-    handleColor: number;
-  };
-}
 
 interface ManeuverNodeVisual {
   nodeId: string;
@@ -154,23 +117,9 @@ function cloneSimulationState(state: SimulationState): SimulationState {
 
 function cloneCommand(command: PropulsionCommand): PropulsionCommand {
   return {
-    startTime: command.startTime,
-    endTime: command.endTime,
-    mode: command.mode,
-    magnitude: command.magnitude,
-    ispSeconds: command.ispSeconds,
+    ...command,
     directionInertial: cloneVector(command.directionInertial)
   };
-}
-
-function normalizeDirection(vector: Vector3): Vector3 {
-  const normalized = normalize(vector);
-  const vectorMagnitude = magnitude(normalized);
-  if (vectorMagnitude === 0) {
-    return { x: 1, y: 0, z: 0 };
-  }
-
-  return normalized;
 }
 
 function rotateVectorAroundZ(vector: Vector3, radians: number): Vector3 {
@@ -188,12 +137,12 @@ let warpFactor = Number.parseFloat(warpSelect.value);
 let maneuverNodes: ManeuverNode[] = [];
 let plannedCommands: PropulsionCommand[] = [];
 let prediction: TrajectoryPoint[] = [];
+let predictionSourceRequestId = 0;
 let predictionRefreshAt = Number.NEGATIVE_INFINITY;
 let bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
 let nextNodeId = 1;
 
 let predictionRequestSequence = 0;
-let latestAppliedPredictionRequestId = 0;
 let predictionInFlight = false;
 let queuedPredictionPayload: WorkerPredictRequest | null = null;
 
@@ -237,11 +186,7 @@ function toSceneScale(meters: number): number {
 }
 
 function setMeshFromState(mesh: THREE.Object3D, statePosition: Vector3) {
-  mesh.position.set(
-    toSceneScale(statePosition.x),
-    toSceneScale(statePosition.y),
-    toSceneScale(statePosition.z)
-  );
+  mesh.position.set(toSceneScale(statePosition.x), toSceneScale(statePosition.y), toSceneScale(statePosition.z));
 }
 
 const scene = new THREE.Scene();
@@ -269,12 +214,7 @@ const sunlight = new THREE.PointLight(0xffdf95, 1.8, 0, 2);
 sunlight.position.set(0, 0, 0);
 scene.add(sunlight);
 
-function createBodyMesh(
-  radius: number,
-  color: number,
-  emissive = 0x000000,
-  unlit = false
-): THREE.Mesh {
+function createBodyMesh(radius: number, color: number, emissive = 0x000000, unlit = false): THREE.Mesh {
   const geometry = new THREE.SphereGeometry(radius, 24, 16);
   const material = unlit
     ? new THREE.MeshBasicMaterial({ color })
@@ -400,17 +340,10 @@ function updatePredictionLine() {
 }
 
 function toSceneVector(position: Vector3): THREE.Vector3 {
-  return new THREE.Vector3(
-    toSceneScale(position.x),
-    toSceneScale(position.y),
-    toSceneScale(position.z)
-  );
+  return new THREE.Vector3(toSceneScale(position.x), toSceneScale(position.y), toSceneScale(position.z));
 }
 
-function getVisibleSpacecraftPosition(
-  spacecraftPosition: Vector3,
-  earthPosition: Vector3
-): THREE.Vector3 {
+function getVisibleSpacecraftPosition(spacecraftPosition: Vector3, earthPosition: Vector3): THREE.Vector3 {
   const spacecraftScene = toSceneVector(spacecraftPosition);
   const earthScene = toSceneVector(earthPosition);
 
@@ -434,10 +367,7 @@ function refreshBodyMeshes() {
     setMeshFromState(mesh, bodyState.position);
   }
 
-  const visibleSpacecraftPosition = getVisibleSpacecraftPosition(
-    simState.spacecraft.position,
-    earthState.position
-  );
+  const visibleSpacecraftPosition = getVisibleSpacecraftPosition(simState.spacecraft.position, earthState.position);
   spacecraftMesh.position.copy(visibleSpacecraftPosition);
 }
 
@@ -447,55 +377,22 @@ function refreshBodyOrbits() {
   bodyOrbitRefreshAt = simState.ttSecondsSinceJ2000 + 12 * 3600;
 }
 
-function commandFromNode(node: ManeuverNode): PropulsionCommand {
-  return {
-    startTime: node.startTime,
-    endTime: node.startTime,
-    mode: "impulse",
-    magnitude: node.magnitude,
-    ispSeconds: node.ispSeconds,
-    directionInertial: normalizeDirection(node.directionInertial)
-  };
-}
-
 function syncPlannedCommandsFromNodes() {
-  plannedCommands = maneuverNodes
-    .map((node) => commandFromNode(node))
-    .sort((left, right) => left.startTime - right.startTime);
-}
-
-function createManeuverNodeFromCommand(
-  command: PropulsionCommand,
-  label: string,
-  source: ManeuverSource,
-  style: { anchorColor: number; handleColor: number }
-): ManeuverNode {
-  return {
-    id: `node-${nextNodeId++}`,
-    label,
-    source,
-    startTime: command.startTime,
-    magnitude: command.magnitude,
-    ispSeconds: command.ispSeconds ?? 320,
-    directionInertial: normalizeDirection(command.directionInertial),
-    style
-  };
+  plannedCommands = commandsFromManeuverNodes(maneuverNodes);
 }
 
 function appendManeuverNodesFromCommands(commands: PropulsionCommand[], source: ManeuverSource, prefix: string) {
-  const style =
-    source === "lambert"
-      ? { anchorColor: 0xff72cf, handleColor: 0x93f9ff }
-      : { anchorColor: 0xf6b73c, handleColor: 0x57ffd4 };
+  const batch = createManeuverNodesFromCommands(commands, {
+    source,
+    prefix,
+    firstNodeId: nextNodeId
+  });
+  nextNodeId = batch.nextNodeId;
 
-  const nodes = commands.map((command, index) =>
-    createManeuverNodeFromCommand(command, `${prefix}-${index + 1}`, source, style)
-  );
-
-  maneuverNodes = [...maneuverNodes, ...nodes].sort((left, right) => left.startTime - right.startTime);
+  maneuverNodes = [...maneuverNodes, ...batch.nodes].sort((left, right) => left.startTime - right.startTime);
   syncPlannedCommandsFromNodes();
   scheduleManeuverVisualRefresh();
-  requestPrediction("append-maneuver");
+  requestPrediction();
 }
 
 function clearManeuverNodeVisuals() {
@@ -523,21 +420,23 @@ function refreshManeuverNodeVisuals() {
     return;
   }
 
+  if (predictionSourceRequestId !== predictionRequestSequence) {
+    return;
+  }
+
   const sortedNodes = [...maneuverNodes].sort((left, right) => left.startTime - right.startTime);
-  let probeState = cloneSimulationState(simState);
 
   for (const node of sortedNodes) {
     if (node.startTime <= simState.ttSecondsSinceJ2000 + 1) {
       continue;
     }
 
-    probeState = simulator.simulateToTime(probeState, node.startTime, plannedCommands);
-    const spacecraftAtNode = probeState.spacecraft;
+    const spacecraftAtNode = sampleTrajectoryAtTime(prediction, node.startTime);
+    if (!spacecraftAtNode) {
+      continue;
+    }
     const earthAtNode = getBodyStateAtTt("earth", node.startTime);
-    const anchorPosition = getVisibleSpacecraftPosition(
-      spacecraftAtNode.position,
-      earthAtNode.position
-    );
+    const anchorPosition = getVisibleSpacecraftPosition(spacecraftAtNode.position, earthAtNode.position);
 
     const anchor = new THREE.Mesh(
       maneuverAnchorGeometry,
@@ -555,7 +454,7 @@ function refreshManeuverNodeVisuals() {
       dragRole: "time"
     };
 
-    const nodeDirection = normalizeDirection(node.directionInertial);
+    const nodeDirection = normalizeManeuverDirection(node.directionInertial);
     const handleDistance = clamp(node.magnitude / 3500, 1.1, 4.5);
     const handlePosition = new THREE.Vector3(
       anchorPosition.x + nodeDirection.x * handleDistance,
@@ -579,10 +478,7 @@ function refreshManeuverNodeVisuals() {
       dragRole: "vector"
     };
 
-    const vectorLineGeometry = new THREE.BufferGeometry().setFromPoints([
-      anchorPosition,
-      handlePosition
-    ]);
+    const vectorLineGeometry = new THREE.BufferGeometry().setFromPoints([anchorPosition, handlePosition]);
     const vectorLine = new THREE.Line(
       vectorLineGeometry,
       new THREE.LineBasicMaterial({
@@ -616,6 +512,24 @@ function scheduleManeuverVisualRefresh() {
   });
 }
 
+function updateLambertPropagationValidation() {
+  const latestArrivalNode = maneuverNodes
+    .filter((node) => node.source === "lambert")
+    .sort((left, right) => right.startTime - left.startTime)[0];
+  if (!latestArrivalNode) {
+    return;
+  }
+
+  const predictedArrival = sampleTrajectoryAtTime(prediction, latestArrivalNode.startTime);
+  if (!predictedArrival) {
+    return;
+  }
+
+  const marsArrival = getBodyStateAtTt("mars", latestArrivalNode.startTime);
+  const missDistanceKilometers = distance(predictedArrival.position, marsArrival.position) / 1000;
+  planStatus.textContent = `Lambert 传播校验: 到达节点距火星 ${missDistanceKilometers.toFixed(0)} km`;
+}
+
 function buildPredictionRequestPayload(): WorkerPredictRequest {
   const lambertWindowSeconds = Number.parseFloat(lambertDays.value) * 86400;
   const horizonSeconds = Math.max(60 * 86400, lambertWindowSeconds + 20 * 86400);
@@ -635,7 +549,7 @@ function dispatchPrediction(payload: WorkerPredictRequest) {
   predictionWorker.postMessage(payload);
 }
 
-function requestPrediction(_reason: string) {
+function requestPrediction() {
   const payload = buildPredictionRequestPayload();
   if (predictionInFlight) {
     queuedPredictionPayload = payload;
@@ -651,13 +565,14 @@ predictionWorker.addEventListener("message", (event: MessageEvent<WorkerPredictR
   predictionInFlight = false;
 
   if (message.type === "result") {
-    if (message.requestId >= latestAppliedPredictionRequestId) {
-      latestAppliedPredictionRequestId = message.requestId;
+    if (message.requestId === predictionRequestSequence) {
       prediction = message.trajectory;
+      predictionSourceRequestId = message.requestId;
       updatePredictionLine();
       scheduleManeuverVisualRefresh();
+      updateLambertPropagationValidation();
     }
-  } else {
+  } else if (message.requestId === predictionRequestSequence) {
     planStatus.textContent = `轨迹预测失败: ${message.error}`;
   }
 
@@ -667,6 +582,12 @@ predictionWorker.addEventListener("message", (event: MessageEvent<WorkerPredictR
     dispatchPrediction(queued);
     predictionRefreshAt = simState.ttSecondsSinceJ2000 + 4 * 3600;
   }
+});
+
+predictionWorker.addEventListener("error", () => {
+  predictionInFlight = false;
+  queuedPredictionPayload = null;
+  planStatus.textContent = "轨迹预测 Worker 已停止，请刷新页面重试";
 });
 
 function refreshManualReadouts() {
@@ -713,36 +634,46 @@ function pruneExpiredManeuverNodes() {
   if (before !== maneuverNodes.length) {
     syncPlannedCommandsFromNodes();
     scheduleManeuverVisualRefresh();
-    requestPrediction("prune-expired-nodes");
+    requestPrediction();
   }
 }
 
 function planEarthMarsTransferHohmann() {
-  const departureTime = simState.ttSecondsSinceJ2000 + 120;
-  const spacecraftDeparture = simulator.simulateToTime(simState, departureTime, plannedCommands).spacecraft;
-  const sunState = getBodyStateAtTt("sun", departureTime);
-  const marsState = getBodyStateAtTt("mars", departureTime);
+  const startTime = simState.ttSecondsSinceJ2000 + 120;
+  const plannerOptions = {
+    phaseToleranceRadians: HOHMANN_PHASE_TOLERANCE_RADIANS,
+    circularityRelativeTolerance: 0.15,
+    coplanarityToleranceRadians: (5 * Math.PI) / 180
+  };
 
-  const plan = planHohmannTransferFromAbsoluteStates(
-    {
-      centralBodyId: "sun",
-      startTime: departureTime,
-      centralBodyState: sunState,
-      departureAbsoluteState: {
-        position: spacecraftDeparture.position,
-        velocity: spacecraftDeparture.velocity
+  const assessAtTime = (departureTime: number) => {
+    const sunState = getBodyStateAtTt("sun", departureTime);
+    return planHohmannTransferFromAbsoluteStates(
+      {
+        centralBodyId: "sun",
+        startTime: departureTime,
+        centralBodyState: sunState,
+        departureAbsoluteState: getBodyStateAtTt("earth", departureTime),
+        targetAbsoluteState: getBodyStateAtTt("mars", departureTime)
       },
-      targetAbsoluteState: marsState
+      CELESTIAL_BODIES.sun.mu,
+      plannerOptions
+    );
+  };
+
+  const bestPlan = searchClosestHohmannWindow(
+    {
+      startTime,
+      searchDurationSeconds: HOHMANN_WINDOW_SEARCH_DAYS * HOHMANN_WINDOW_STEP_SECONDS,
+      stepSeconds: HOHMANN_WINDOW_STEP_SECONDS
     },
-    CELESTIAL_BODIES.sun.mu
-  );
+    assessAtTime
+  ).assessment;
 
-  const commands = convertBurnPlanToImpulsiveCommands(plan, {
-    ispSeconds: 350
-  });
-
-  appendManeuverNodesFromCommands(commands, "hohmann", "H");
-  planStatus.textContent = `Hohmann 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 脉冲机动节点可拖拽编辑`;
+  const windowUtc = ttSecondsSinceJ2000ToUtcDate(bestPlan.burns[0].ttSecondsSinceJ2000).toISOString();
+  const phaseErrorDegrees = (bestPlan.phaseAngleErrorRadians * 180) / Math.PI;
+  const alignment = bestPlan.isPhaseAligned ? "窗口已对齐" : "最接近窗口仍超出容差";
+  planStatus.textContent = `Hohmann 理论估算（未加入机动）: ${alignment}, ${windowUtc}, 相位误差 ${phaseErrorDegrees.toFixed(2)}°, dV ${(bestPlan.totalDeltaV / 1000).toFixed(2)} km/s；请使用 Lambert 生成可传播节点`;
 }
 
 function planEarthMarsTransferLambert() {
@@ -919,27 +850,24 @@ canvas.addEventListener("pointermove", (event) => {
     const adjustedZ = clamp(dragState.initialDirection.z - deltaY * VECTOR_Z_PER_PIXEL, -0.95, 0.95);
     const planarMagnitude = Math.sqrt(Math.max(0, rotated.x * rotated.x + rotated.y * rotated.y));
 
-    const normalizedPlanar = planarMagnitude > 0 ? { x: rotated.x / planarMagnitude, y: rotated.y / planarMagnitude } : { x: 1, y: 0 };
+    const normalizedPlanar =
+      planarMagnitude > 0 ? { x: rotated.x / planarMagnitude, y: rotated.y / planarMagnitude } : { x: 1, y: 0 };
     const xyScale = Math.sqrt(1 - adjustedZ * adjustedZ);
 
-    node.directionInertial = normalizeDirection({
+    node.directionInertial = normalizeManeuverDirection({
       x: normalizedPlanar.x * xyScale,
       y: normalizedPlanar.y * xyScale,
       z: adjustedZ
     });
 
-    node.magnitude = clamp(
-      dragState.initialMagnitude - deltaY * DELTA_V_PER_PIXEL,
-      MIN_NODE_DELTA_V,
-      MAX_NODE_DELTA_V
-    );
+    node.magnitude = clamp(dragState.initialMagnitude - deltaY * DELTA_V_PER_PIXEL, MIN_NODE_DELTA_V, MAX_NODE_DELTA_V);
 
     planStatus.textContent = `${node.label} 脉冲 Δv: ${node.magnitude.toFixed(0)} m/s, 方向已更新`;
   }
 
   syncPlannedCommandsFromNodes();
   scheduleManeuverVisualRefresh();
-  requestPrediction("drag-node-edit");
+  requestPrediction();
 });
 
 function stopDrag(pointerId: number) {
@@ -956,7 +884,7 @@ function stopDrag(pointerId: number) {
     // ignore capture release errors
   }
 
-  requestPrediction("drag-stop");
+  requestPrediction();
   scheduleManeuverVisualRefresh();
 }
 
@@ -988,7 +916,7 @@ function animationFrame(timestamp: number) {
   }
 
   if (simState.ttSecondsSinceJ2000 >= predictionRefreshAt) {
-    requestPrediction("periodic-refresh");
+    requestPrediction();
   }
 
   if (simState.ttSecondsSinceJ2000 >= bodyOrbitRefreshAt) {
@@ -1024,7 +952,7 @@ jumpEpochButton.addEventListener("click", () => {
   planStatus.textContent = "已跳转时刻并重置飞行器状态";
   bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
   scheduleManeuverVisualRefresh();
-  requestPrediction("jump-epoch");
+  requestPrediction();
 });
 
 warpSelect.addEventListener("change", () => {
@@ -1032,29 +960,37 @@ warpSelect.addEventListener("change", () => {
 });
 
 planEarthMarsButton.addEventListener("click", () => {
-  planEarthMarsTransferHohmann();
+  try {
+    planEarthMarsTransferHohmann();
+  } catch (error) {
+    planStatus.textContent = `Hohmann 条件评估失败: ${error instanceof Error ? error.message : String(error)}`;
+  }
 });
 
 planLambertButton.addEventListener("click", () => {
-  planEarthMarsTransferLambert();
+  try {
+    planEarthMarsTransferLambert();
+  } catch (error) {
+    planStatus.textContent = `Lambert 规划失败: ${error instanceof Error ? error.message : String(error)}`;
+  }
 });
 
 clearPlanButton.addEventListener("click", () => {
   maneuverNodes = [];
   syncPlannedCommandsFromNodes();
   scheduleManeuverVisualRefresh();
-  requestPrediction("clear-plan");
+  requestPrediction();
   planStatus.textContent = "已清空计划机动";
 });
 
 manualAccel.addEventListener("input", refreshManualReadouts);
 manualAngle.addEventListener("input", refreshManualReadouts);
 manualBurnEnabled.addEventListener("change", () => {
-  requestPrediction("toggle-manual-burn");
+  requestPrediction();
 });
 lambertDays.addEventListener("input", () => {
   refreshLambertReadouts();
-  requestPrediction("update-lambert-window");
+  requestPrediction();
 });
 lambertRetrograde.addEventListener("change", refreshLambertReadouts);
 
@@ -1068,7 +1004,7 @@ refreshLambertReadouts();
 updateViewportSize();
 refreshBodyOrbits();
 scheduleManeuverVisualRefresh();
-requestPrediction("initial-load");
+requestPrediction();
 refreshBodyMeshes();
 updateTelemetry();
 requestAnimationFrame(animationFrame);

@@ -1,9 +1,10 @@
 import type { BodyId } from "../../constants/planetaryConstants.js";
 import type { KinematicState } from "../../types/kinematics.js";
-import type {
-  EphemerisDataSource,
-  EphemerisResolutionReport,
-  ResolvedBodyState
+import {
+  assertCompleteBodyRecord,
+  type EphemerisDataSource,
+  type EphemerisResolutionReport,
+  type ResolvedBodyState
 } from "./types.js";
 
 export interface EphemerisPipelineOptions {
@@ -36,22 +37,33 @@ export class EphemerisPipeline {
     throw new Error(`No ephemeris data source could resolve body ${bodyId}`);
   }
 
-  async getBodyStatesAtTt(
+  async getBodyStatesAtTt<const TBodyIds extends readonly BodyId[]>(
     ttSecondsSinceJ2000: number,
-    bodyIds: readonly BodyId[]
-  ): Promise<EphemerisResolutionReport> {
-    const states: Partial<Record<BodyId, KinematicState>> = {};
-    const sourceByBody: Partial<Record<BodyId, string>> = {};
+    bodyIds: TBodyIds
+  ): Promise<EphemerisResolutionReport<TBodyIds[number]>> {
+    type RequestedBodyId = TBodyIds[number];
+    const states: Partial<Record<RequestedBodyId, KinematicState>> = {};
+    const sourceByBody: Partial<Record<RequestedBodyId, string>> = {};
 
-    for (const bodyId of bodyIds) {
-      const resolved = await this.getBodyStateAtTt(bodyId, ttSecondsSinceJ2000);
-      states[bodyId] = resolved.state;
-      sourceByBody[bodyId] = resolved.source;
+    const resolvedBodies = await Promise.all(
+      bodyIds.map(async (bodyId) => ({
+        bodyId: bodyId as RequestedBodyId,
+        resolved: await this.getBodyStateAtTt(bodyId, ttSecondsSinceJ2000)
+      }))
+    );
+
+    for (const { bodyId: requestedBodyId, resolved } of resolvedBodies) {
+      states[requestedBodyId] = resolved.state;
+      sourceByBody[requestedBodyId] = resolved.source;
     }
 
+    const requestedBodyIds = bodyIds as readonly RequestedBodyId[];
+    assertCompleteBodyRecord(states, requestedBodyIds, "Ephemeris state record");
+    assertCompleteBodyRecord(sourceByBody, requestedBodyIds, "Ephemeris source record");
+
     return {
-      states: states as Record<BodyId, KinematicState>,
-      sourceByBody: sourceByBody as Record<BodyId, string>
+      states,
+      sourceByBody
     };
   }
 }

@@ -101,7 +101,9 @@ button {
   background: linear-gradient(120deg, var(--accent), #ffd78a);
   font-weight: 700;
   cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 button:hover {

@@ -1,7 +1,12 @@
-import type { BodyId } from "../../constants/planetaryConstants.js";
+import { CELESTIAL_BODIES, type BodyId } from "../../constants/planetaryConstants.js";
 import { subtract } from "../../math/vector3.js";
 import type { KinematicState } from "../../types/kinematics.js";
-import type { EphemerisDataSource } from "./types.js";
+import {
+  STANDARD_EPHEMERIS_REFERENCE,
+  assertCompleteBodyRecord,
+  type EphemerisDataSource,
+  type EphemerisReferenceMetadata
+} from "./types.js";
 
 const METERS_PER_KILOMETER = 1000;
 
@@ -11,7 +16,18 @@ export interface SpiceTableSample {
   velocityKilometersPerSecond: [number, number, number];
 }
 
-export type SpiceTableDataset = Partial<Record<BodyId, SpiceTableSample[]>>;
+export interface SpiceTableMetadata extends EphemerisReferenceMetadata {
+  [key: string]: unknown;
+}
+
+export type SpiceTableDataset = Partial<Record<BodyId, SpiceTableSample[]>> & {
+  metadata: SpiceTableMetadata;
+};
+
+export type SynchronousBodyStateProvider = <const TBodyIds extends readonly BodyId[]>(
+  ttSecondsSinceJ2000: number,
+  bodyIds: TBodyIds
+) => Record<TBodyIds[number], KinematicState>;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -42,19 +58,50 @@ export function parseSpiceTableDataset(rawData: unknown): SpiceTableDataset {
     throw new Error("SPICE dataset must be an object keyed by body id");
   }
 
-  const result: SpiceTableDataset = {};
-  const bodyEntries = Object.entries(rawData as Record<string, unknown>);
+  const rawRecord = rawData as Record<string, unknown>;
+  const rawMetadata = rawRecord.metadata;
+  if (!rawMetadata || typeof rawMetadata !== "object" || Array.isArray(rawMetadata)) {
+    throw new Error("SPICE dataset metadata is required");
+  }
+
+  const metadataRecord = rawMetadata as Record<string, unknown>;
+  for (const [field, expectedValue] of Object.entries(STANDARD_EPHEMERIS_REFERENCE)) {
+    if (metadataRecord[field] !== expectedValue) {
+      throw new Error(
+        `Unsupported SPICE metadata ${field}: expected ${expectedValue}, received ${String(metadataRecord[field])}`
+      );
+    }
+  }
+
+  const result: SpiceTableDataset = {
+    metadata: Object.freeze({ ...(rawMetadata as SpiceTableMetadata) })
+  };
+  const bodyEntries = Object.entries(rawRecord);
   for (const [bodyKey, rawSamples] of bodyEntries) {
-    if (!Array.isArray(rawSamples)) {
+    if (bodyKey === "metadata") {
       continue;
     }
+    if (!Object.hasOwn(CELESTIAL_BODIES, bodyKey)) {
+      throw new Error(`Unknown SPICE body key: ${bodyKey}`);
+    }
+    if (!Array.isArray(rawSamples)) {
+      throw new Error(`SPICE samples for ${bodyKey} must be an array`);
+    }
 
-    const samples = rawSamples.map((sample) => {
-      assertSampleShape(sample);
-      return sample;
-    });
+    const samples = rawSamples
+      .map((sample) => {
+        assertSampleShape(sample);
+        return sample;
+      })
+      .sort((a, b) => a.ttSecondsSinceJ2000 - b.ttSecondsSinceJ2000);
 
-    result[bodyKey as BodyId] = samples.sort((a, b) => a.ttSecondsSinceJ2000 - b.ttSecondsSinceJ2000);
+    for (let index = 1; index < samples.length; index += 1) {
+      if (samples[index - 1].ttSecondsSinceJ2000 === samples[index].ttSecondsSinceJ2000) {
+        throw new Error(`Duplicate SPICE timestamp for ${bodyKey}: ${samples[index].ttSecondsSinceJ2000}`);
+      }
+    }
+
+    result[bodyKey as BodyId] = samples;
   }
 
   return result;
@@ -94,25 +141,36 @@ function interpolateSample(a: SpiceTableSample, b: SpiceTableSample, alpha: numb
 
 export class SpiceTableProvider implements EphemerisDataSource {
   readonly name = "spice-table";
+  readonly metadata: SpiceTableMetadata;
 
   private readonly dataset: SpiceTableDataset;
 
   constructor(dataset: SpiceTableDataset) {
-    this.dataset = dataset;
+    const validatedDataset = parseSpiceTableDataset(dataset);
+    this.dataset = validatedDataset;
+    this.metadata = validatedDataset.metadata;
   }
 
-  async getBodyStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): Promise<KinematicState | null> {
+  getBodyStateAtTtSync(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState | null {
     const bodySamples = this.dataset[bodyId];
     if (!bodySamples || bodySamples.length === 0) {
       return null;
     }
 
-    if (ttSecondsSinceJ2000 <= bodySamples[0].ttSecondsSinceJ2000) {
+    if (ttSecondsSinceJ2000 < bodySamples[0].ttSecondsSinceJ2000) {
+      return null;
+    }
+
+    if (ttSecondsSinceJ2000 === bodySamples[0].ttSecondsSinceJ2000) {
       return toKinematicState(bodySamples[0]);
     }
 
     const lastSample = bodySamples[bodySamples.length - 1];
-    if (ttSecondsSinceJ2000 >= lastSample.ttSecondsSinceJ2000) {
+    if (ttSecondsSinceJ2000 > lastSample.ttSecondsSinceJ2000) {
+      return null;
+    }
+
+    if (ttSecondsSinceJ2000 === lastSample.ttSecondsSinceJ2000) {
       return toKinematicState(lastSample);
     }
 
@@ -124,12 +182,37 @@ export class SpiceTableProvider implements EphemerisDataSource {
       }
 
       const alpha =
-        (ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000) /
-        (right.ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000);
+        (ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000) / (right.ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000);
       return interpolateSample(left, right, alpha);
     }
 
     return null;
+  }
+
+  async getBodyStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): Promise<KinematicState | null> {
+    return this.getBodyStateAtTtSync(bodyId, ttSecondsSinceJ2000);
+  }
+
+  createBodyStateProvider(): SynchronousBodyStateProvider {
+    return <const TBodyIds extends readonly BodyId[]>(
+      ttSecondsSinceJ2000: number,
+      bodyIds: TBodyIds
+    ): Record<TBodyIds[number], KinematicState> => {
+      type RequestedBodyId = TBodyIds[number];
+      const states: Partial<Record<RequestedBodyId, KinematicState>> = {};
+
+      for (const bodyId of bodyIds) {
+        const requestedBodyId = bodyId as RequestedBodyId;
+        const state = this.getBodyStateAtTtSync(bodyId, ttSecondsSinceJ2000);
+        if (!state) {
+          throw new Error(`SPICE table does not cover ${bodyId} at TT ${ttSecondsSinceJ2000}`);
+        }
+        states[requestedBodyId] = state;
+      }
+
+      assertCompleteBodyRecord(states, bodyIds as readonly RequestedBodyId[], "SPICE body-state record");
+      return states;
+    };
   }
 
   getCoverage(bodyId: BodyId) {
@@ -173,8 +256,7 @@ export class SpiceTableProvider implements EphemerisDataSource {
       const interpolated = interpolateSample(
         left,
         right,
-        (ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000) /
-          (right.ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000)
+        (ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000) / (right.ttSecondsSinceJ2000 - left.ttSecondsSinceJ2000)
       );
 
       const residual = subtract(interpolated.position, predictedByVelocity);

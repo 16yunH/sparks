@@ -1,32 +1,10 @@
 import { SolarSystemSimulator } from "../../../src/dynamics/simulator.js";
 import type {
-  PropulsionCommand,
-  SimulationState,
-  TrajectoryPoint
-} from "../../../src/dynamics/types.js";
-
-interface WorkerPredictRequest {
-  type: "predict";
-  requestId: number;
-  initialState: SimulationState;
-  commands: PropulsionCommand[];
-  horizonSeconds: number;
-  sampleIntervalSeconds: number;
-}
-
-interface WorkerPredictResult {
-  type: "result";
-  requestId: number;
-  trajectory: TrajectoryPoint[];
-}
-
-interface WorkerPredictError {
-  type: "error";
-  requestId: number;
-  error: string;
-}
-
-type WorkerPredictResponse = WorkerPredictResult | WorkerPredictError;
+  WorkerPredictError,
+  WorkerPredictRequest,
+  WorkerPredictResponse,
+  WorkerPredictResult
+} from "./predictionProtocol.js";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const simulator = new SolarSystemSimulator({

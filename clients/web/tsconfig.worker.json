@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "declaration": false,
+    "lib": ["ES2022", "WebWorker"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "rootDir": "../..",
+    "skipLibCheck": false,
+    "types": []
+  },
+  "include": ["src/trajectoryPredictor.worker.ts", "src/predictionProtocol.ts"]
+}

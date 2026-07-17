@@ -1,11 +1,4 @@
-import {
-  cross,
-  dot,
-  magnitude,
-  scale,
-  subtract,
-  type Vector3
-} from "../math/vector3.js";
+import { cross, dot, magnitude, scale, subtract, type Vector3 } from "../math/vector3.js";
 
 export interface LambertSolverOptions {
   prograde?: boolean;
@@ -40,6 +33,47 @@ interface TransferEvaluation {
 const TWO_PI = 2 * Math.PI;
 const DEFAULT_MIN_Z = -16 * Math.PI * Math.PI;
 const DEFAULT_MAX_Z = 16 * Math.PI * Math.PI;
+
+function assertFiniteVector(name: string, vector: Vector3): void {
+  if (!vector || !Number.isFinite(vector.x) || !Number.isFinite(vector.y) || !Number.isFinite(vector.z)) {
+    throw new Error(`${name} must contain finite x, y, and z components`);
+  }
+}
+
+function normalizeOptions(options: LambertSolverOptions): Required<LambertSolverOptions> {
+  if (!options || typeof options !== "object") {
+    throw new Error("Lambert solver options must be an object");
+  }
+
+  const normalized = {
+    prograde: options.prograde ?? true,
+    maxIterations: options.maxIterations ?? 120,
+    toleranceSeconds: options.toleranceSeconds ?? 1e-6,
+    minZ: options.minZ ?? DEFAULT_MIN_Z,
+    maxZ: options.maxZ ?? DEFAULT_MAX_Z
+  };
+
+  if (typeof normalized.prograde !== "boolean") {
+    throw new Error("prograde must be a boolean");
+  }
+  if (!Number.isInteger(normalized.maxIterations) || normalized.maxIterations <= 0) {
+    throw new Error("maxIterations must be a positive integer");
+  }
+  if (!Number.isFinite(normalized.toleranceSeconds) || normalized.toleranceSeconds <= 0) {
+    throw new Error("toleranceSeconds must be finite and positive");
+  }
+  if (!Number.isFinite(normalized.minZ)) {
+    throw new Error("minZ must be finite");
+  }
+  if (!Number.isFinite(normalized.maxZ)) {
+    throw new Error("maxZ must be finite");
+  }
+  if (normalized.minZ >= normalized.maxZ) {
+    throw new Error("minZ must be less than maxZ");
+  }
+
+  return normalized;
+}
 
 function clamp(value: number, lower: number, upper: number): number {
   return Math.max(lower, Math.min(upper, value));
@@ -124,10 +158,7 @@ function evaluateTransferForZ(z: number, terms: GeometryTerms, centralMu: number
   }
 
   const s = stumpffS(z);
-  const y =
-    terms.r1Magnitude +
-    terms.r2Magnitude +
-    (terms.aTerm * (z * s - 1)) / Math.sqrt(c);
+  const y = terms.r1Magnitude + terms.r2Magnitude + (terms.aTerm * (z * s - 1)) / Math.sqrt(c);
 
   if (y <= 0) {
     return null;
@@ -244,11 +275,9 @@ function solveZParameter(
       Math.abs(sample.residual) < Math.abs(best.residual) ? sample : best
     );
 
-    return {
-      z: nearest.z,
-      evaluation: nearest.evaluation,
-      iterations: options.maxIterations + scanSteps
-    };
+    throw new Error(
+      `Lambert solver could not bracket a solution in the configured z range; nearest residual was ${nearest.residual} seconds`
+    );
   }
 
   let lower = bracketLower;
@@ -286,11 +315,9 @@ function solveZParameter(
   }
 
   const fallback = Math.abs(lower.residual) < Math.abs(upper.residual) ? lower : upper;
-  return {
-    z: fallback.z,
-    evaluation: fallback.evaluation,
-    iterations: options.maxIterations * 3
-  };
+  throw new Error(
+    `Lambert solver failed to converge within ${options.maxIterations} bisection iterations; nearest residual was ${fallback.residual} seconds`
+  );
 }
 
 export function solveLambertTransfer(
@@ -300,21 +327,18 @@ export function solveLambertTransfer(
   centralMu: number,
   options: LambertSolverOptions = {}
 ): LambertSolution {
-  if (timeOfFlightSeconds <= 0) {
-    throw new Error("Lambert solver requires positive time of flight");
+  assertFiniteVector("departurePosition", departurePosition);
+  assertFiniteVector("arrivalPosition", arrivalPosition);
+
+  if (!Number.isFinite(timeOfFlightSeconds) || timeOfFlightSeconds <= 0) {
+    throw new Error("Lambert solver time of flight must be finite and positive");
   }
 
-  if (centralMu <= 0) {
-    throw new Error("Lambert solver requires positive central gravitational parameter");
+  if (!Number.isFinite(centralMu) || centralMu <= 0) {
+    throw new Error("Lambert solver central gravitational parameter must be finite and positive");
   }
 
-  const normalizedOptions = {
-    prograde: options.prograde ?? true,
-    maxIterations: options.maxIterations ?? 120,
-    toleranceSeconds: options.toleranceSeconds ?? 1e-6,
-    minZ: options.minZ ?? DEFAULT_MIN_Z,
-    maxZ: options.maxZ ?? DEFAULT_MAX_Z
-  };
+  const normalizedOptions = normalizeOptions(options);
 
   const terms = buildGeometryTerms(departurePosition, arrivalPosition, normalizedOptions.prograde);
   const solved = solveZParameter(timeOfFlightSeconds, terms, centralMu, normalizedOptions);
@@ -328,21 +352,25 @@ export function solveLambertTransfer(
     throw new Error("Lambert solver produced singular g term");
   }
 
-  const departureVelocity = scale(
-    subtract(arrivalPosition, scale(departurePosition, f)),
-    1 / g
-  );
+  const departureVelocity = scale(subtract(arrivalPosition, scale(departurePosition, f)), 1 / g);
 
-  const arrivalVelocity = scale(
-    subtract(scale(arrivalPosition, gDot), departurePosition),
-    1 / g
-  );
+  const arrivalVelocity = scale(subtract(scale(arrivalPosition, gDot), departurePosition), 1 / g);
+
+  const timeOfFlightResidualSeconds = solved.evaluation.timeOfFlightSeconds - timeOfFlightSeconds;
+  if (
+    !Number.isFinite(timeOfFlightResidualSeconds) ||
+    Math.abs(timeOfFlightResidualSeconds) > normalizedOptions.toleranceSeconds
+  ) {
+    throw new Error(
+      `Lambert solver residual ${timeOfFlightResidualSeconds} seconds exceeds tolerance ${normalizedOptions.toleranceSeconds} seconds`
+    );
+  }
 
   return {
     departureVelocity,
     arrivalVelocity,
     transferAngleRadians: terms.transferAngle,
     iterations: solved.iterations,
-    timeOfFlightResidualSeconds: solved.evaluation.timeOfFlightSeconds - timeOfFlightSeconds
+    timeOfFlightResidualSeconds
   };
 }

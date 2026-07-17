@@ -2,29 +2,33 @@ import type { BodyId } from "../../constants/planetaryConstants.js";
 import {
   J2000_JULIAN_DATE,
   julianDateToUnixSeconds,
+  ttToTdbUnixSeconds,
   unixSecondsToJulianDate
 } from "../../time/timeScales.js";
 import type { KinematicState } from "../../types/kinematics.js";
-import type { EphemerisDataSource } from "./types.js";
+import { STANDARD_EPHEMERIS_REFERENCE, type EphemerisDataSource } from "./types.js";
 
 const METERS_PER_KILOMETER = 1000;
 
+// Primary planet BodyIds use planetary-system barycenters. This matches the
+// targets available in standard JPL DE SPICE kernels; natural satellites use
+// their individual body centers.
 const HORIZONS_COMMAND_BY_BODY: Record<BodyId, string> = {
   sun: "10",
-  mercury: "199",
-  venus: "299",
-  earth: "399",
+  mercury: "1",
+  venus: "2",
+  earth: "3",
   moon: "301",
-  mars: "499",
-  jupiter: "599",
+  mars: "4",
+  jupiter: "5",
   io: "501",
   europa: "502",
   ganymede: "503",
   callisto: "504",
-  saturn: "699",
+  saturn: "6",
   titan: "606",
-  uranus: "799",
-  neptune: "899",
+  uranus: "7",
+  neptune: "8",
   triton: "801"
 };
 
@@ -75,12 +79,18 @@ export function parseHorizonsVectorResponse(responseText: string): KinematicStat
   };
 }
 
-function ttSecondsSinceJ2000ToJulianDate(ttSecondsSinceJ2000: number): number {
+function ttSecondsSinceJ2000ToJulianDateTt(ttSecondsSinceJ2000: number): number {
   return J2000_JULIAN_DATE + ttSecondsSinceJ2000 / 86400;
+}
+
+function ttSecondsSinceJ2000ToJulianDateTdb(ttSecondsSinceJ2000: number): number {
+  const ttUnixSeconds = julianDateToUnixSeconds(ttSecondsSinceJ2000ToJulianDateTt(ttSecondsSinceJ2000));
+  return unixSecondsToJulianDate(ttToTdbUnixSeconds(ttUnixSeconds));
 }
 
 export class HorizonsApiProvider implements EphemerisDataSource {
   readonly name = "jpl-horizons-api";
+  readonly metadata = STANDARD_EPHEMERIS_REFERENCE;
 
   private readonly endpointUrl: string;
   private readonly centerCode: string;
@@ -91,7 +101,11 @@ export class HorizonsApiProvider implements EphemerisDataSource {
 
   constructor(options: HorizonsApiProviderOptions = {}) {
     this.endpointUrl = options.endpointUrl ?? "https://ssd.jpl.nasa.gov/api/horizons.api";
-    this.centerCode = options.centerCode ?? "500@10";
+    const centerCode = options.centerCode ?? "500@10";
+    if (centerCode !== "500@10") {
+      throw new Error("Horizons centerCode must remain 500@10 to match the declared SUN observer");
+    }
+    this.centerCode = centerCode;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 12_000;
     this.cacheTtlMs = options.cacheTtlMs ?? 5 * 60 * 1000;
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -110,7 +124,9 @@ export class HorizonsApiProvider implements EphemerisDataSource {
       return cachedEntry.state;
     }
 
-    const julianDate = ttSecondsSinceJ2000ToJulianDate(ttSecondsSinceJ2000);
+    // Horizons vector epochs are TDB. Convert the pipeline's TT epoch before
+    // sending TLIST instead of relabeling the same numeric Julian date.
+    const julianDate = ttSecondsSinceJ2000ToJulianDateTdb(ttSecondsSinceJ2000);
     const query = new URLSearchParams({
       format: "text",
       COMMAND: command,
@@ -145,12 +161,16 @@ export class HorizonsApiProvider implements EphemerisDataSource {
   }
 
   createMetadata(ttSecondsSinceJ2000: number) {
-    const julianDate = ttSecondsSinceJ2000ToJulianDate(ttSecondsSinceJ2000);
-    const ttUnixSeconds = julianDateToUnixSeconds(julianDate);
+    const julianDateTt = ttSecondsSinceJ2000ToJulianDateTt(ttSecondsSinceJ2000);
+    const julianDateTdb = ttSecondsSinceJ2000ToJulianDateTdb(ttSecondsSinceJ2000);
+    const ttUnixSeconds = julianDateToUnixSeconds(julianDateTt);
 
     return {
+      ...this.metadata,
       centerCode: this.centerCode,
-      julianDate,
+      julianDate: julianDateTt,
+      julianDateTt,
+      julianDateTdb,
       ttUnixSeconds,
       ttIso: new Date(ttUnixSeconds * 1000).toISOString(),
       source: this.name,

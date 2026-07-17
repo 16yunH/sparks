@@ -30,6 +30,12 @@ const SAFETY = 0.9;
 const MIN_FACTOR = 0.2;
 const MAX_FACTOR = 5;
 
+function assertFinite(value: number, label: string): void {
+  if (!Number.isFinite(value)) {
+    throw new Error(`${label} must be finite`);
+  }
+}
+
 function linearCombination(base: readonly number[], step: number, terms: Array<[readonly number[], number]>): number[] {
   return base.map((baseValue, index) => {
     let value = baseValue;
@@ -65,6 +71,48 @@ export function integrateDormandPrince54(
   system: ODESystem,
   options: DormandPrinceOptions = {}
 ): IntegratorResult {
+  const absTolerance = options.absTolerance ?? DEFAULT_ABS_TOLERANCE;
+  const relTolerance = options.relTolerance ?? DEFAULT_REL_TOLERANCE;
+  const minStepMagnitude = options.minStepSeconds ?? DEFAULT_MIN_STEP_SECONDS;
+  const maxStepMagnitude = options.maxStepSeconds ?? DEFAULT_MAX_STEP_SECONDS;
+  const maxIterations = options.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+
+  assertFinite(tStart, "tStart");
+  assertFinite(tEnd, "tEnd");
+  if (initialState.length === 0) {
+    throw new Error("initialState must not be empty");
+  }
+  initialState.forEach((value, index) => assertFinite(value, `initialState[${index}]`));
+
+  assertFinite(absTolerance, "absTolerance");
+  if (absTolerance <= 0) {
+    throw new Error("absTolerance must be greater than 0");
+  }
+  assertFinite(relTolerance, "relTolerance");
+  if (relTolerance < 0) {
+    throw new Error("relTolerance must be at least 0");
+  }
+  assertFinite(minStepMagnitude, "minStepSeconds");
+  if (minStepMagnitude <= 0) {
+    throw new Error("minStepSeconds must be greater than 0");
+  }
+  assertFinite(maxStepMagnitude, "maxStepSeconds");
+  if (maxStepMagnitude < minStepMagnitude) {
+    throw new Error("maxStepSeconds must be greater than or equal to minStepSeconds");
+  }
+  if (options.initialStepSeconds !== undefined) {
+    assertFinite(options.initialStepSeconds, "initialStepSeconds");
+    if (options.initialStepSeconds <= 0) {
+      throw new Error("initialStepSeconds must be greater than 0");
+    }
+    if (options.initialStepSeconds < minStepMagnitude || options.initialStepSeconds > maxStepMagnitude) {
+      throw new Error("initialStepSeconds must be between minStepSeconds and maxStepSeconds");
+    }
+  }
+  if (!Number.isInteger(maxIterations) || maxIterations <= 0) {
+    throw new Error("maxIterations must be a positive integer");
+  }
+
   const direction = Math.sign(tEnd - tStart);
   if (direction === 0) {
     return {
@@ -72,12 +120,6 @@ export function integrateDormandPrince54(
       stats: { acceptedSteps: 0, rejectedSteps: 0, iterations: 0 }
     };
   }
-
-  const absTolerance = options.absTolerance ?? DEFAULT_ABS_TOLERANCE;
-  const relTolerance = options.relTolerance ?? DEFAULT_REL_TOLERANCE;
-  const minStepMagnitude = options.minStepSeconds ?? DEFAULT_MIN_STEP_SECONDS;
-  const maxStepMagnitude = options.maxStepSeconds ?? DEFAULT_MAX_STEP_SECONDS;
-  const maxIterations = options.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
   let t = tStart;
   let state = [...initialState];
@@ -87,6 +129,14 @@ export function integrateDormandPrince54(
   let acceptedSteps = 0;
   let rejectedSteps = 0;
   let iterations = 0;
+  const evaluateSystem = (time: number, candidateState: readonly number[]): number[] => {
+    const derivative = system(time, candidateState);
+    if (derivative.length !== initialState.length) {
+      throw new Error(`system derivative must contain ${initialState.length} values`);
+    }
+    derivative.forEach((value, index) => assertFinite(value, `system derivative[${index}]`));
+    return derivative;
+  };
 
   while (direction * (tEnd - t) > 0) {
     iterations += 1;
@@ -98,10 +148,16 @@ export function integrateDormandPrince54(
       step = tEnd - t;
     }
 
-    const k1 = system(t, state);
-    const k2 = system(t + step * (1 / 5), linearCombination(state, step, [[k1, 1 / 5]]));
-    const k3 = system(t + step * (3 / 10), linearCombination(state, step, [[k1, 3 / 40], [k2, 9 / 40]]));
-    const k4 = system(
+    const k1 = evaluateSystem(t, state);
+    const k2 = evaluateSystem(t + step * (1 / 5), linearCombination(state, step, [[k1, 1 / 5]]));
+    const k3 = evaluateSystem(
+      t + step * (3 / 10),
+      linearCombination(state, step, [
+        [k1, 3 / 40],
+        [k2, 9 / 40]
+      ])
+    );
+    const k4 = evaluateSystem(
       t + step * (4 / 5),
       linearCombination(state, step, [
         [k1, 44 / 45],
@@ -109,7 +165,7 @@ export function integrateDormandPrince54(
         [k3, 32 / 9]
       ])
     );
-    const k5 = system(
+    const k5 = evaluateSystem(
       t + step * (8 / 9),
       linearCombination(state, step, [
         [k1, 19372 / 6561],
@@ -118,7 +174,7 @@ export function integrateDormandPrince54(
         [k4, -212 / 729]
       ])
     );
-    const k6 = system(
+    const k6 = evaluateSystem(
       t + step,
       linearCombination(state, step, [
         [k1, 9017 / 3168],
@@ -128,7 +184,7 @@ export function integrateDormandPrince54(
         [k5, -5103 / 18656]
       ])
     );
-    const k7 = system(
+    const k7 = evaluateSystem(
       t + step,
       linearCombination(state, step, [
         [k1, 35 / 384],
@@ -166,9 +222,7 @@ export function integrateDormandPrince54(
     }
 
     const factor =
-      errorNorm === 0
-        ? MAX_FACTOR
-        : Math.max(MIN_FACTOR, Math.min(MAX_FACTOR, SAFETY * Math.pow(errorNorm, -1 / 5)));
+      errorNorm === 0 ? MAX_FACTOR : Math.max(MIN_FACTOR, Math.min(MAX_FACTOR, SAFETY * Math.pow(errorNorm, -1 / 5)));
     const nextStepMagnitude = Math.min(maxStepMagnitude, Math.max(minStepMagnitude, Math.abs(step) * factor));
     step = direction * nextStepMagnitude;
 

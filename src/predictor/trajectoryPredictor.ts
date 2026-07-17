@@ -1,9 +1,5 @@
-import { SolarSystemSimulator } from "../dynamics/simulator.js";
-import type {
-  PropulsionCommand,
-  SimulationState,
-  TrajectoryPoint
-} from "../dynamics/types.js";
+import type { SolarSystemSimulator } from "../dynamics/simulator.js";
+import type { PropulsionCommand, SimulationState, TrajectoryPoint } from "../dynamics/types.js";
 
 export interface PredictionRequest {
   initialState: SimulationState;

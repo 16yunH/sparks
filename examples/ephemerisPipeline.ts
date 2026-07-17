@@ -10,7 +10,7 @@ import {
 const epoch = new Date("2026-04-16T00:00:00Z");
 const ttSecondsSinceJ2000 = utcDateToTtSecondsSinceJ2000(epoch);
 
-const bodies: BodyId[] = ["earth", "mars", "jupiter"];
+const bodies = ["earth", "mars", "jupiter"] as const satisfies readonly BodyId[];
 const pipeline = new EphemerisPipeline({
   sources: [
     new HorizonsApiProvider({

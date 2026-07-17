@@ -1,58 +1,71 @@
-# Sparks Simulation Core (Bootstrap)
+# Sparks
 
-This repository starts the implementation of a high-fidelity solar-system spacecraft simulation sandbox.
+Sparks is a TypeScript solar-system trajectory sandbox. It combines a deterministic propagation core, maneuver-planning utilities, pluggable ephemeris sources, and a Three.js browser client. The project is intended for engineering experiments and visualization; it is not a mission-certified flight-dynamics system.
 
-## Current implementation scope
+## What is implemented
 
-- Time-scale conversion utilities (UTC/TAI/TT/TDB)
-- Celestial constants for the Sun, planets, and major moons
-- Kepler-based ephemeris bootstrap (J2000-based elements)
-- Real ephemeris data pipeline (Horizons online provider + SPICE table provider + analytical fallback)
-- N-body gravity + optional thrust command model
-- Adaptive Dormand-Prince 5(4) integrator
-- Maneuver planner (coplanar Hohmann + Lambert universal-variable transfer)
-- Real-time trajectory predictor API
-- Web visualization shell (Three.js 3D view, timeline/warp/control panel)
-- Maneuver node visualization and drag editing in 3D viewport
-- Trajectory prediction offloaded to Web Worker
+- UTC, TAI, TT, and approximate TDB time conversion
+- Analytical J2000 planetary ephemerides for an offline baseline
+- Prioritized ephemeris resolution through JPL Horizons, sampled SPICE tables, and analytical fallback
+- N-body point-mass gravity, optional J2, instantaneous impulses, prescribed acceleration, and finite thrust
+- Adaptive Dormand–Prince 5(4) integration with explicit validation and failure modes
+- Coplanar circular Hohmann assessment, including launch-phase validation
+- Universal-variable Lambert planning that fails when it cannot meet the configured residual tolerance
+- A Web Worker trajectory predictor and an interactive Three.js visualization
+
+The public physics contract is documented in [docs/physics-conventions.md](docs/physics-conventions.md).
 
 ## Quick start
 
+Node.js `^20.19.0` or `>=22.13.0` is required.
+
 ```bash
 npm install
-npm test
+npm run check
 npm run example
-npm run example:ephemeris
-npm run spice:preprocess
-npm run spice:preprocess:offline
 npm run web:dev
 ```
 
-## Useful scripts
+`npm run check` runs all TypeScript checks, linting, formatting verification, coverage-gated tests, Python preprocessing tests, the library build, and the browser build.
 
-- `npm run ephemeris:fetch -- --utc=2026-04-16T00:00:00Z --bodies=earth,mars,jupiter`
-	- Fetch a real-state snapshot from JPL Horizons into `data/ephemeris/horizons/`.
-- `npm run spice:preprocess`
-	- Run offline SPICE-kernel preprocessing and emit `data/ephemeris/spice/generated-spice-table.json` (auto-downloads missing kernels; if NAIF is unreachable, falls back to sample table with explicit metadata).
-- `npm run spice:preprocess:offline`
-	- Skip kernel downloads and immediately generate output from fallback sample (fast path for restricted networks).
-- `npm run spice:preprocess:strict`
-	- Require real kernels (no fallback); useful when validating scientific-fidelity data pipeline.
-- `npm run web:dev`
-	- Launch the web shell (3D view, timeline, warp, manual burn, Lambert/Hohmann planning, drag-edit maneuver nodes).
-- `npm run web:build`
-	- Produce static web artifacts into `dist-web/`.
+## Ephemeris workflows
 
-## Data pipeline notes
+```bash
+# Fetch a network snapshot from JPL Horizons.
+npm run ephemeris:fetch -- --utc=2026-04-16T00:00:00Z --bodies=earth,mars,jupiter
 
-- Horizons provider: pulls real vectors from JPL API when network is available.
-- SPICE table provider: consumes pre-exported state tables (sample in `data/ephemeris/spice/`).
-- Ephemeris pipeline resolves bodies by priority order and falls back safely.
-- SPICE offline preprocess workflow is under `tools/ephemeris/spice/`.
+# Generate a table from verified HTTPS SPICE kernels; use the bundled sample if unavailable.
+npm run spice:preprocess
 
-## Notes
+# Exercise the fallback path without spiceypy or network access.
+npm run spice:preprocess:offline
 
-- Physics units are SI (meters, seconds, kilograms, Newtons).
-- This is an implementation slice that now includes real-data pipeline interfaces.
-- In restricted-network environments, Horizons requests can fail and the fallback source will be used.
-- Web bundle is split into runtime and vendor chunks to improve initial load behavior.
+# Require real kernels and fail instead of using the sample.
+npm run spice:preprocess:strict
+```
+
+The sampled-table provider interpolates only inside its declared coverage and returns no state outside it, allowing the next pipeline source to run. Tables are validated as Sun-observed, ecliptic J2000, TT-tagged planetary-system-barycenter data and converted from kilometres to SI units when read.
+
+The asynchronous `EphemerisPipeline` is suited to network-backed resolution. A validated `SpiceTableProvider` also exposes `createBodyStateProvider()` for the simulator's synchronous propagation loop.
+
+## Browser client
+
+```bash
+npm run web:dev
+npm run web:build
+npm run web:preview
+```
+
+Trajectory propagation runs in a Worker. The main thread samples completed trajectories for rendering maneuver nodes rather than propagating months of dynamics during interaction. Lambert plans become editable impulse nodes and display a propagated Mars-arrival miss distance. The Hohmann control is deliberately an opportunity assessment: it checks circularity, coplanarity, and phase, reports a candidate window, and does not inject an invalid low-Earth-orbit-to-heliocentric burn sequence.
+
+## Accuracy boundaries
+
+- The built-in analytical ephemeris is a low-order bootstrap, not precision navigation data.
+- SPICE tables use linear interpolation; accuracy depends on the source kernels and sample cadence.
+- The default Sun-centered dynamics frame includes translational indirect acceleration but is not a rotating frame.
+- J2 axes are fixed J2000 directions unless a custom provider supplies its own matching axes.
+- The mass model tracks total mass and does not separately model dry mass.
+- Hohmann planning assumes circular, coplanar, same-direction two-body orbits.
+- Lambert planning is a zero-revolution two-body transfer model; a converged Lambert residual does not by itself guarantee an N-body intercept.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the required verification workflow.

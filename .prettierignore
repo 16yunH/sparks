@@ -1,0 +1,7 @@
+dist/
+dist-web/
+coverage/
+node_modules/
+data/ephemeris/horizons/
+data/ephemeris/spice/generated-*.json
+data/ephemeris/spice/kernels/

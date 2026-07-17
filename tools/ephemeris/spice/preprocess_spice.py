@@ -12,20 +12,57 @@ Output JSON structure is directly consumable by SpiceTableProvider:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict, List
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 
-try:
-    import spiceypy as spice
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit(
-        "spiceypy is required. Install with: pip install -r tools/ephemeris/spice/requirements.txt"
-    ) from exc
+DEFAULT_MAX_KERNEL_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_KERNEL_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+
+# Primary planet BodyIds are planetary-system barycenters, matching Horizons
+# command IDs 1..8 and the targets provided by JPL DE kernels. Satellite BodyIds
+# remain individual body centers.
+SPICE_TARGET_BY_BODY_ID = {
+    "sun": "SUN",
+    "mercury": "MERCURY BARYCENTER",
+    "venus": "VENUS BARYCENTER",
+    "earth": "EARTH BARYCENTER",
+    "moon": "MOON",
+    "mars": "MARS BARYCENTER",
+    "jupiter": "JUPITER BARYCENTER",
+    "io": "IO",
+    "europa": "EUROPA",
+    "ganymede": "GANYMEDE",
+    "callisto": "CALLISTO",
+    "saturn": "SATURN BARYCENTER",
+    "titan": "TITAN",
+    "uranus": "URANUS BARYCENTER",
+    "neptune": "NEPTUNE BARYCENTER",
+    "triton": "TRITON",
+}
+
+
+class SpiceDependencyError(RuntimeError):
+    """Raised only when kernel processing actually needs spiceypy."""
+
+
+def _load_spiceypy():
+    try:
+        import spiceypy  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise SpiceDependencyError(
+            "spiceypy is required for kernel processing. Install with: "
+            "pip install -r tools/ephemeris/spice/requirements.txt"
+        ) from exc
+
+    return spiceypy
 
 
 @dataclass
@@ -39,6 +76,8 @@ class SamplingConfig:
 class SpiceConfig:
     kernels: List[str]
     kernel_urls: Dict[str, str]
+    kernel_sha256: Dict[str, str]
+    max_kernel_download_bytes: int
     frame: str
     abcorr: str
     observer: str
@@ -52,10 +91,52 @@ def read_config(config_path: Path) -> SpiceConfig:
     kernels = data.get("kernels")
     if not isinstance(kernels, list) or not kernels:
         raise ValueError("config.kernels must be a non-empty array")
+    if any(not isinstance(item, str) or not item.strip() for item in kernels):
+        raise ValueError("config.kernels entries must be non-empty strings")
+    if len(set(kernels)) != len(kernels):
+        raise ValueError("config.kernels must not contain duplicates")
+    configured_kernels = set(kernels)
 
     kernel_urls_raw = data.get("kernelUrls", {})
     if not isinstance(kernel_urls_raw, dict):
         raise ValueError("config.kernelUrls must be an object when present")
+    for kernel_path, kernel_url in kernel_urls_raw.items():
+        if not isinstance(kernel_path, str) or not isinstance(kernel_url, str):
+            raise ValueError("config.kernelUrls must map kernel paths to URL strings")
+        parsed_url = urlparse(kernel_url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc:
+            raise ValueError(f"Kernel URL for {kernel_path} must use HTTPS")
+        if kernel_path not in configured_kernels:
+            raise ValueError(f"kernelUrls entry {kernel_path} is not a configured kernel")
+
+    max_download_bytes = data.get(
+        "maxKernelDownloadBytes", DEFAULT_MAX_KERNEL_DOWNLOAD_BYTES
+    )
+    if (
+        isinstance(max_download_bytes, bool)
+        or not isinstance(max_download_bytes, int)
+        or max_download_bytes <= 0
+        or max_download_bytes > MAX_KERNEL_DOWNLOAD_BYTES
+    ):
+        raise ValueError(
+            "config.maxKernelDownloadBytes must be a positive integer no greater than "
+            f"{MAX_KERNEL_DOWNLOAD_BYTES}"
+        )
+
+    kernel_sha256_raw = data.get("kernelSha256", {})
+    if not isinstance(kernel_sha256_raw, dict):
+        raise ValueError("config.kernelSha256 must be an object when present")
+    kernel_sha256: Dict[str, str] = {}
+    for kernel_path, digest in kernel_sha256_raw.items():
+        if kernel_path not in configured_kernels:
+            raise ValueError(f"SHA-256 entry {kernel_path} is not a configured kernel")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdefABCDEF" for character in digest)
+        ):
+            raise ValueError(f"Invalid SHA-256 digest for kernel {kernel_path}")
+        kernel_sha256[kernel_path] = digest.lower()
 
     sampling_raw = data.get("sampling")
     if not isinstance(sampling_raw, dict):
@@ -76,13 +157,35 @@ def read_config(config_path: Path) -> SpiceConfig:
     for key, value in bodies.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ValueError("config.bodies must map body-id strings to SPICE target strings")
+        expected_target = SPICE_TARGET_BY_BODY_ID.get(key)
+        if expected_target is None:
+            raise ValueError(f"Unknown body id in config.bodies: {key}")
+        if value != expected_target:
+            target_type = (
+                "SYSTEM_BARYCENTER" if "BARYCENTER" in expected_target else "BODY_CENTER"
+            )
+            raise ValueError(
+                f"config.bodies.{key} must be {expected_target} to preserve {target_type} semantics"
+            )
+
+    frame = data.get("frame", "ECLIPJ2000")
+    if frame != "ECLIPJ2000":
+        raise ValueError("config.frame must be ECLIPJ2000")
+    observer = data.get("observer", "SUN")
+    if observer != "SUN":
+        raise ValueError("config.observer must be SUN")
+    abcorr = data.get("abcorr", "NONE")
+    if abcorr != "NONE":
+        raise ValueError("config.abcorr must be NONE")
 
     return SpiceConfig(
         kernels=[str(item) for item in kernels],
         kernel_urls={str(k): str(v) for k, v in kernel_urls_raw.items()},
-        frame=str(data.get("frame", "ECLIPJ2000")),
-        abcorr=str(data.get("abcorr", "NONE")),
-        observer=str(data.get("observer", "SUN")),
+        kernel_sha256=kernel_sha256,
+        max_kernel_download_bytes=max_download_bytes,
+        frame=frame,
+        abcorr=abcorr,
+        observer=observer,
         sampling=SamplingConfig(start_utc=start_utc, end_utc=end_utc, step_seconds=step_seconds),
         bodies={str(k): str(v) for k, v in bodies.items()},
     )
@@ -95,6 +198,9 @@ def _resolve_kernel_path(raw_path: str) -> Path:
 def _download_missing_kernels(
     missing_kernels: List[tuple[str, Path]],
     kernel_urls: Dict[str, str],
+    *,
+    max_download_bytes: int = DEFAULT_MAX_KERNEL_DOWNLOAD_BYTES,
+    kernel_sha256: Dict[str, str] | None = None,
 ) -> None:
     if not missing_kernels:
         return
@@ -104,24 +210,74 @@ def _download_missing_kernels(
         normalized_urls[key] = value
         normalized_urls[str(_resolve_kernel_path(key))] = value
 
+    normalized_hashes: Dict[str, str] = {}
+    for key, value in (kernel_sha256 or {}).items():
+        normalized_hashes[key] = value.lower()
+        normalized_hashes[str(_resolve_kernel_path(key))] = value.lower()
+
     for raw_path, resolved_path in missing_kernels:
         kernel_url = normalized_urls.get(raw_path) or normalized_urls.get(str(resolved_path))
         if not kernel_url:
+            continue
+        expected_sha256 = normalized_hashes.get(raw_path) or normalized_hashes.get(
+            str(resolved_path)
+        )
+
+        parsed_url = urlparse(kernel_url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc:
+            print(f"Warning: refusing non-HTTPS kernel URL: {kernel_url}")
             continue
 
         resolved_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading kernel: {kernel_url} -> {resolved_path}")
 
+        temporary_path: Path | None = None
         try:
-            with urlopen(kernel_url, timeout=20) as response, resolved_path.open("wb") as output_handle:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    output_handle.write(chunk)
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            if resolved_path.exists():
-                resolved_path.unlink()
+            with urlopen(kernel_url, timeout=20) as response:
+                final_url = response.geturl()
+                parsed_final_url = urlparse(final_url)
+                if parsed_final_url.scheme != "https" or not parsed_final_url.netloc:
+                    raise ValueError(f"download redirected to a non-HTTPS URL: {final_url}")
+
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None and int(content_length) > max_download_bytes:
+                    raise ValueError(
+                        f"declared size {content_length} exceeds limit {max_download_bytes} bytes"
+                    )
+
+                total_bytes = 0
+                digest = hashlib.sha256()
+                with NamedTemporaryFile(
+                    mode="wb",
+                    dir=resolved_path.parent,
+                    prefix=f".{resolved_path.name}.",
+                    suffix=".download",
+                    delete=False,
+                ) as output_handle:
+                    temporary_path = Path(output_handle.name)
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_download_bytes:
+                            raise ValueError(
+                                f"download exceeded limit {max_download_bytes} bytes"
+                            )
+                        digest.update(chunk)
+                        output_handle.write(chunk)
+
+            actual_sha256 = digest.hexdigest()
+            if expected_sha256 is not None and actual_sha256 != expected_sha256:
+                raise ValueError(
+                    f"SHA-256 mismatch: expected {expected_sha256}, received {actual_sha256}"
+                )
+
+            temporary_path.replace(resolved_path)
+            temporary_path = None
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
             print(f"Warning: failed to download kernel {kernel_url}: {exc}")
 
 
@@ -147,6 +303,14 @@ def _build_missing_kernels_error(
     return FileNotFoundError("\n".join(lines))
 
 
+def _file_sha256(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as input_handle:
+        while chunk := input_handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sample_spice_states(
     config: SpiceConfig,
     *,
@@ -158,12 +322,31 @@ def sample_spice_states(
 
     missing_pairs = [(raw_path, path) for raw_path, path in kernel_pairs if not path.exists()]
     if missing_pairs and download_missing:
-        _download_missing_kernels(missing_pairs, config.kernel_urls)
+        _download_missing_kernels(
+            missing_pairs,
+            config.kernel_urls,
+            max_download_bytes=config.max_kernel_download_bytes,
+            kernel_sha256=config.kernel_sha256,
+        )
         missing_pairs = [(raw_path, path) for raw_path, path in kernel_pairs if not path.exists()]
 
     if missing_pairs:
         raise _build_missing_kernels_error(config_path, [path for _, path in missing_pairs])
 
+    for raw_path, resolved_path in kernel_pairs:
+        expected_sha256 = config.kernel_sha256.get(raw_path) or config.kernel_sha256.get(
+            str(resolved_path)
+        )
+        if expected_sha256 is None:
+            continue
+        actual_sha256 = _file_sha256(resolved_path)
+        if actual_sha256 != expected_sha256:
+            raise ValueError(
+                f"SHA-256 mismatch for {resolved_path}: expected {expected_sha256}, "
+                f"received {actual_sha256}"
+            )
+
+    spice = _load_spiceypy()
     for kernel_path in kernel_paths:
         spice.furnsh(kernel_path)
 
@@ -183,6 +366,8 @@ def sample_spice_states(
                 "frame": config.frame,
                 "abcorr": config.abcorr,
                 "observer": config.observer,
+                "timeScale": "TT",
+                "planetaryTargetType": "SYSTEM_BARYCENTER",
                 "kernelPaths": kernel_paths,
                 "sampling": {
                     "startUtc": config.sampling.start_utc,
@@ -197,9 +382,12 @@ def sample_spice_states(
             for index in range(steps + 1):
                 et = et_start + index * config.sampling.step_seconds
                 state, _ = spice.spkezr(target_name, et, config.frame, config.abcorr, config.observer)
+                # SPICE ET is TDB-like seconds past J2000. Convert to TDT (the
+                # SPICE name for TT) before labeling the table epoch as TT.
+                tt_seconds_since_j2000 = float(spice.unitim(et, "ET", "TDT"))
                 samples.append(
                     {
-                        "ttSecondsSinceJ2000": float(et),
+                        "ttSecondsSinceJ2000": tt_seconds_since_j2000,
                         "positionKilometers": [float(state[0]), float(state[1]), float(state[2])],
                         "velocityKilometersPerSecond": [float(state[3]), float(state[4]), float(state[5])],
                     }
@@ -246,7 +434,7 @@ def main() -> None:
             config_path=config_path,
             download_missing=args.download_missing,
         )
-    except FileNotFoundError as kernel_error:
+    except (FileNotFoundError, SpiceDependencyError) as kernel_error:
         if not args.fallback_sample:
             raise
 

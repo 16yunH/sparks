@@ -1,11 +1,8 @@
-import {
-  ASTRONOMICAL_UNIT_METERS,
-  CELESTIAL_BODIES,
-  type BodyId
-} from "../constants/planetaryConstants.js";
+import { ASTRONOMICAL_UNIT_METERS, CELESTIAL_BODIES, type BodyId } from "../constants/planetaryConstants.js";
 import { add } from "../math/vector3.js";
 import type { KinematicState } from "../types/kinematics.js";
-import { OrbitalElements, propagateOrbitalState } from "./kepler.js";
+import { propagateOrbitalState, type OrbitalElements } from "./kepler.js";
+import { assertCompleteBodyRecord } from "./pipeline/types.js";
 
 const J2000_EPOCH_TT_SECONDS = 0;
 
@@ -126,16 +123,19 @@ export function getBodyStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): K
   return resolveBodyState(bodyId, ttSecondsSinceJ2000, {});
 }
 
-export function getBodyStatesAtTt(
+export function getBodyStatesAtTt<const TBodyIds extends readonly BodyId[]>(
   ttSecondsSinceJ2000: number,
-  bodyIds: readonly BodyId[]
-): Record<BodyId, KinematicState> {
+  bodyIds: TBodyIds
+): Record<TBodyIds[number], KinematicState> {
+  type RequestedBodyId = TBodyIds[number];
   const cache: Partial<Record<BodyId, KinematicState>> = {};
-  const result: Partial<Record<BodyId, KinematicState>> = {};
+  const result: Partial<Record<RequestedBodyId, KinematicState>> = {};
 
   for (const bodyId of bodyIds) {
-    result[bodyId] = resolveBodyState(bodyId, ttSecondsSinceJ2000, cache);
+    const requestedBodyId = bodyId as RequestedBodyId;
+    result[requestedBodyId] = resolveBodyState(bodyId, ttSecondsSinceJ2000, cache);
   }
 
-  return result as Record<BodyId, KinematicState>;
+  assertCompleteBodyRecord(result, bodyIds as readonly RequestedBodyId[], "Analytical ephemeris state record");
+  return result;
 }
