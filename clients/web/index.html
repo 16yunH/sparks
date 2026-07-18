@@ -3,82 +3,357 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Sparks Solar Navigator</title>
+    <meta name="theme-color" content="#07111d" />
+    <meta name="description" content="Sparks Mission Workbench — 用真实轨道力学设计、传播并审查地火任务。" />
+    <title>Sparks Mission Workbench v0.2</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
   <body>
-    <div class="layout">
-      <aside class="panel controls-panel">
-        <h1>Sparks Solar Navigator</h1>
-        <p class="subtitle">真实轨道力学驱动的太阳系飞行壳层（MVP）</p>
-
-        <div class="control-group">
-          <label for="epochInput">Epoch 跳转</label>
-          <input id="epochInput" type="datetime-local" />
-          <button id="jumpEpochButton" type="button">跳转到该时刻</button>
+    <div class="app-shell">
+      <header class="topbar" aria-label="任务文件工具栏">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">S</div>
+          <div>
+            <div class="brand-line">SPARKS <span class="version-badge">v0.2</span></div>
+            <div class="brand-subtitle">MISSION WORKBENCH</div>
+          </div>
         </div>
 
-        <div class="control-group">
-          <label for="warpSelect">时间加速</label>
+        <label class="project-name" for="missionNameInput">
+          <span>项目</span>
+          <input id="missionNameInput" type="text" value="Earth → Mars 2028" maxlength="80" />
+        </label>
+
+        <div class="document-state" id="documentState" role="status" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="saveState">已保存本地草稿</span>
+        </div>
+
+        <nav class="topbar-actions" aria-label="文件与编辑操作">
+          <button id="newMissionButton" type="button" class="toolbar-button">新建</button>
+          <button id="importMissionButton" type="button" class="toolbar-button">导入</button>
+          <input id="importMissionInput" type="file" accept="application/json,.json" hidden />
+          <button id="exportMissionButton" type="button" class="toolbar-button">导出 JSON</button>
+          <span class="toolbar-separator" aria-hidden="true"></span>
+          <button id="undoButton" type="button" class="icon-button" title="撤销 (⌘/Ctrl+Z)" aria-label="撤销">↶</button>
+          <button id="redoButton" type="button" class="icon-button" title="重做 (⌘/Ctrl+Shift+Z)" aria-label="重做">
+            ↷
+          </button>
+        </nav>
+      </header>
+
+      <div class="workspace">
+        <aside class="sidebar sidebar-left panel" aria-label="任务设计器">
+          <div class="panel-heading">
+            <div>
+              <div class="eyebrow">MISSION DESIGN</div>
+              <h1>地火任务向导</h1>
+            </div>
+            <span class="step-badge">1 / 3</span>
+          </div>
+
+          <section class="control-section">
+            <div class="section-title-row">
+              <h2>01 · 任务边界</h2>
+              <span class="section-state section-state-ready">READY</span>
+            </div>
+
+            <div class="field-grid field-grid-two">
+              <label class="field" for="originSelect">
+                <span>出发天体</span>
+                <select id="originSelect">
+                  <option value="earth" selected>Earth · 地球</option>
+                </select>
+              </label>
+              <label class="field" for="targetSelect">
+                <span>目标天体</span>
+                <select id="targetSelect">
+                  <option value="mars" selected>Mars · 火星</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field" for="epochInput">
+              <span>出发 Epoch（本地时间）</span>
+              <input id="epochInput" type="datetime-local" step="0.001" />
+            </label>
+
+            <div class="field-grid field-grid-two">
+              <label class="field" for="departureAltitudeInput">
+                <span>地球泊车轨道</span>
+                <div class="input-with-unit">
+                  <input id="departureAltitudeInput" type="number" min="160" max="2000" step="10" value="450" />
+                  <span>km</span>
+                </div>
+              </label>
+              <label class="field" for="arrivalAltitudeInput">
+                <span>火星目标轨道</span>
+                <div class="input-with-unit">
+                  <input id="arrivalAltitudeInput" type="number" min="100" max="2000" step="10" value="250" />
+                  <span>km</span>
+                </div>
+              </label>
+            </div>
+          </section>
+
+          <section class="control-section">
+            <div class="section-title-row">
+              <h2>02 · 航天器</h2>
+              <span class="section-state">EDITABLE</span>
+            </div>
+            <div class="field-grid field-grid-three">
+              <label class="field" for="wetMassInput">
+                <span>湿质量</span>
+                <div class="input-with-unit compact-unit">
+                  <input id="wetMassInput" type="number" min="1" step="100" value="13000" />
+                  <span>kg</span>
+                </div>
+              </label>
+              <label class="field" for="dryMassInput">
+                <span>干质量</span>
+                <div class="input-with-unit compact-unit">
+                  <input id="dryMassInput" type="number" min="1" step="100" value="2500" />
+                  <span>kg</span>
+                </div>
+              </label>
+              <label class="field" for="ispInput">
+                <span>比冲</span>
+                <div class="input-with-unit compact-unit">
+                  <input id="ispInput" type="number" min="1" step="1" value="450" />
+                  <span>s</span>
+                </div>
+              </label>
+            </div>
+          </section>
+
+          <section class="control-section">
+            <div class="section-title-row">
+              <h2>03 · 转移策略</h2>
+              <span class="section-state section-state-active">ACTIVE</span>
+            </div>
+            <label class="field" for="lambertDays">
+              <span>飞行时间</span>
+              <input id="lambertDays" type="range" min="60" max="500" step="1" value="220" />
+            </label>
+            <div class="range-readout">
+              <span id="lambertDaysValue">220 d</span>
+              <label class="numeric-inline" for="transferDaysInput">
+                <input id="transferDaysInput" type="number" min="60" max="500" step="any" value="220" />
+                <span>days</span>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input id="lambertRetrograde" type="checkbox" />
+              <span>使用逆行 Lambert 解</span>
+              <span id="lambertDirectionValue" class="mono-pill">PROGRADE</span>
+            </label>
+
+            <div class="primary-action-stack">
+              <button id="planLambertButton" type="button" class="primary-button">
+                <span>生成地火任务方案</span>
+                <span aria-hidden="true">→</span>
+              </button>
+              <button id="planEarthMarsButton" type="button" class="secondary-button">搜索最近 Hohmann 窗口</button>
+            </div>
+            <div id="planStatus" class="status-line" role="status" aria-live="polite">尚未生成任务方案</div>
+          </section>
+
+          <details class="advanced-controls">
+            <summary>仿真与手动推进</summary>
+            <div class="advanced-body">
+              <button id="jumpEpochButton" type="button" class="secondary-button">跳转 Epoch 并重置</button>
+              <label class="checkbox-row">
+                <input id="manualBurnEnabled" type="checkbox" />
+                <span>启用手动推进</span>
+              </label>
+              <small class="advanced-note">仅影响当前实时沙盒状态；不保存，也不进入后台预测或任务时间线。</small>
+              <label class="field" for="manualAccel"><span>加速度 m/s²</span></label>
+              <input id="manualAccel" type="range" min="0" max="4" step="0.05" value="0.3" />
+              <label class="field" for="manualAngle"><span>推进方向角</span></label>
+              <input id="manualAngle" type="range" min="0" max="360" step="1" value="90" />
+              <div class="range-readout">
+                <span id="manualAccelValue">0.30</span>
+                <span id="manualAngleValue">90°</span>
+              </div>
+            </div>
+          </details>
+        </aside>
+
+        <main class="viewport-panel panel" aria-label="三维太阳系视图">
+          <div class="viewport-toolbar">
+            <div class="view-tabs" role="tablist" aria-label="视图模式">
+              <button type="button" class="view-tab is-active" role="tab" aria-selected="true">3D 轨迹</button>
+              <button type="button" class="view-tab" role="tab" aria-selected="false" disabled>轨道平面</button>
+            </div>
+            <div class="scene-hint">拖动旋转 · 滚轮缩放 · 拖动节点调整</div>
+          </div>
+
+          <canvas id="viewport" tabindex="0" aria-label="太阳系三维轨迹画布"></canvas>
+
+          <div id="sceneLoading" class="scene-loading" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>正在初始化传播引擎…</span>
+          </div>
+
+          <div class="trajectory-legend" aria-label="轨迹图例">
+            <span><i class="legend-line legend-planned"></i>计划轨迹</span>
+            <span><i class="legend-line legend-propagated"></i>N-body 数值传播</span>
+            <span><i class="legend-dot legend-node"></i>机动节点</span>
+          </div>
+
+          <div class="viewport-badge" id="viewportBadge">HELIOCENTRIC · J2000</div>
+        </main>
+
+        <aside class="sidebar sidebar-right panel" aria-label="任务分析器">
+          <section class="analysis-section metrics-section">
+            <div class="section-title-row">
+              <div>
+                <div class="eyebrow">MISSION HEALTH</div>
+                <h2>任务指标</h2>
+              </div>
+              <span id="metricStatus" class="health-badge">DRAFT</span>
+            </div>
+
+            <div class="metric-grid">
+              <article class="metric-card metric-card-primary">
+                <span>预算总 Δv</span>
+                <strong id="metricTotalDeltaV">—</strong>
+                <small>km/s</small>
+              </article>
+              <article class="metric-card">
+                <span>预算末质量</span>
+                <strong id="metricFinalMass">—</strong>
+                <small>kg</small>
+              </article>
+              <article class="metric-card">
+                <span>C3</span>
+                <strong id="metricC3">—</strong>
+                <small>km²/s²</small>
+              </article>
+              <article class="metric-card">
+                <span>计划火星 v∞</span>
+                <strong id="metricArrivalVInfinity">—</strong>
+                <small>km/s</small>
+              </article>
+              <article class="metric-card metric-card-wide">
+                <span>传播末端偏差</span>
+                <strong id="metricMissDistance">—</strong>
+                <small>km</small>
+              </article>
+            </div>
+          </section>
+
+          <section class="analysis-section">
+            <div class="section-title-row">
+              <h2>任务事件</h2>
+              <span id="eventCount" class="count-badge">0</span>
+            </div>
+            <ol id="eventTimeline" class="event-timeline" aria-live="polite">
+              <li class="empty-state">生成任务后显示发射、SOI 与到达事件</li>
+            </ol>
+          </section>
+
+          <section class="analysis-section maneuver-section">
+            <div class="section-title-row">
+              <h2>机动节点</h2>
+              <div class="section-actions">
+                <button id="addManeuverNodeButton" type="button" class="mini-button" aria-label="新增 TCM 节点">
+                  ＋
+                </button>
+                <button
+                  id="clearPlanButton"
+                  type="button"
+                  class="mini-button mini-button-danger"
+                  aria-label="清空机动节点"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+            <div id="maneuverNodeList" class="maneuver-list" role="listbox" aria-label="机动节点列表">
+              <div class="empty-state">暂无机动节点</div>
+            </div>
+
+            <form id="maneuverInspector" class="maneuver-inspector" hidden>
+              <div class="inspector-heading">
+                <div>
+                  <span>NUMERIC INSPECTOR</span>
+                  <strong id="selectedNodeName">—</strong>
+                </div>
+                <button id="deleteManeuverNodeButton" type="button" class="text-danger">删除节点</button>
+              </div>
+              <label class="field" for="nodeTimeInput">
+                <span>点火时刻</span>
+                <input id="nodeTimeInput" type="datetime-local" step="0.001" />
+              </label>
+              <div class="field-grid field-grid-two">
+                <label class="field" for="nodeDeltaVInput">
+                  <span>Δv (m/s)</span>
+                  <input id="nodeDeltaVInput" type="number" min="0" max="25000" step="0.1" />
+                </label>
+                <label class="field" for="nodeIspInput">
+                  <span>Isp (s)</span>
+                  <input id="nodeIspInput" type="number" min="1" step="1" />
+                </label>
+              </div>
+              <fieldset class="vector-fields">
+                <legend>惯性方向单位向量</legend>
+                <label for="nodeDirectionX"
+                  ><span>X</span><input id="nodeDirectionX" type="number" step="0.000001"
+                /></label>
+                <label for="nodeDirectionY"
+                  ><span>Y</span><input id="nodeDirectionY" type="number" step="0.000001"
+                /></label>
+                <label for="nodeDirectionZ"
+                  ><span>Z</span><input id="nodeDirectionZ" type="number" step="0.000001"
+                /></label>
+              </fieldset>
+              <button id="applyManeuverNodeButton" type="submit" class="secondary-button">应用数值修改</button>
+            </form>
+          </section>
+
+          <details class="analysis-section telemetry-section">
+            <summary>实时遥测</summary>
+            <div id="telemetry"></div>
+          </details>
+        </aside>
+      </div>
+
+      <footer class="timeline-dock panel" aria-label="任务时间线控制">
+        <button id="playPauseButton" type="button" class="transport-button" aria-label="暂停仿真">Ⅱ</button>
+        <label class="warp-control" for="warpSelect">
+          <span>WARP</span>
           <select id="warpSelect">
-            <option value="1">1x</option>
-            <option value="10">10x</option>
-            <option value="100" selected>100x</option>
-            <option value="1000">1000x</option>
-            <option value="10000">10000x</option>
+            <option value="1">1×</option>
+            <option value="10">10×</option>
+            <option value="100" selected>100×</option>
+            <option value="1000">1k×</option>
+            <option value="10000">10k×</option>
           </select>
-          <button id="playPauseButton" type="button">暂停</button>
-        </div>
-
-        <div class="control-group">
-          <label>
-            <input id="manualBurnEnabled" type="checkbox" />
-            手动推进
-          </label>
-          <label for="manualAccel">加速度 m/s^2</label>
-          <input id="manualAccel" type="range" min="0" max="4" step="0.05" value="0.3" />
-          <label for="manualAngle">推进方向角 度</label>
-          <input id="manualAngle" type="range" min="0" max="360" step="1" value="90" />
-          <div class="inline-values">
-            <span id="manualAccelValue">0.30</span>
-            <span id="manualAngleValue">90°</span>
+        </label>
+        <div class="timeline-track-wrap">
+          <div class="timeline-labels">
+            <span id="timelineStartLabel">DEP</span>
+            <strong id="timelineCurrentLabel">T+00:00:00</strong>
+            <span id="timelineEndLabel">ARR</span>
           </div>
+          <input id="missionTimeline" type="range" min="0" max="1000" step="1" value="0" aria-label="任务时间位置" />
+          <div id="timelineMarkers" class="timeline-markers" aria-hidden="true"></div>
         </div>
-
-        <div class="control-group">
-          <label for="lambertDays">Lambert 转移天数</label>
-          <input id="lambertDays" type="range" min="120" max="380" step="1" value="260" />
-          <div class="inline-values">
-            <span id="lambertDaysValue">260 d</span>
-            <span id="lambertDirectionValue">prograde</span>
-          </div>
-          <label>
-            <input id="lambertRetrograde" type="checkbox" />
-            使用逆行 Lambert 解
-          </label>
-          <button id="planLambertButton" type="button">规划地火 Lambert 机动</button>
-          <button id="planEarthMarsButton" type="button" class="secondary">检查地火 Hohmann 窗口</button>
-          <button id="clearPlanButton" type="button" class="secondary">清空计划机动</button>
-          <div id="planStatus" class="status-line">暂无计划机动</div>
+        <div class="simulation-clock">
+          <span>SIM UTC</span>
+          <strong id="simulationClock">—</strong>
         </div>
-
-        <div class="control-group">
-          <h2>遥测</h2>
-          <div id="telemetry"></div>
-        </div>
-      </aside>
-
-      <main class="panel viewport-panel">
-        <canvas id="viewport"></canvas>
-      </main>
+      </footer>
     </div>
 
+    <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="./src/main.ts"></script>
   </body>
 </html>

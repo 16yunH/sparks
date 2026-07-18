@@ -31,6 +31,7 @@ export interface ManeuverNodeBatch {
 }
 
 const DEFAULT_IMPULSE_ISP_SECONDS = 320;
+export const MISSION_EPOCH_NODE_TOLERANCE_SECONDS = 1e-6;
 
 const LAMBERT_NODE_STYLE: ManeuverNodeStyle = { anchorColor: 0xff72cf, handleColor: 0x93f9ff };
 
@@ -50,6 +51,11 @@ export function normalizeManeuverDirection(vector: Vector3): Vector3 {
   }
 
   return normalize(vector);
+}
+
+/** Returns true when a UI maneuver should be folded into the mission's post-event initial state. */
+export function isManeuverAtMissionEpoch(startTime: number, missionEpoch: number): boolean {
+  return Math.abs(startTime - missionEpoch) <= MISSION_EPOCH_NODE_TOLERANCE_SECONDS;
 }
 
 function assertValidImpulseCommand(command: PropulsionCommand): asserts command is ImpulseCommand {

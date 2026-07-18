@@ -22,11 +22,14 @@ Validated table and network data use this reference contract:
 - frame: `ECLIPJ2000`
 - observer/origin: `SUN`
 - time scale: `TT`
-- planetary targets: planetary-system barycenters
+- primary-planet targets: planetary-system barycenters
+- natural-satellite targets: individual body centers
 
 Sampled SPICE positions and velocities are stored as kilometres and kilometres per second, then converted to SI units at the provider boundary. Exact endpoint samples are supported. Requests before the first sample or after the last sample return no result; the provider does not clamp or extrapolate.
 
 The asynchronous ephemeris pipeline evaluates sources in priority order for each body and resolves requested bodies concurrently. A propagation step itself is synchronous, so a `SpiceTableProvider` can be adapted with `createBodyStateProvider()` after its data is loaded and validated.
+
+The built-in analytical dynamics provider has an additional, explicit contract. `getBodyCenterStateAtTt()` and the backwards-compatible `getBodyStateAtTt()` return physical body centers for every gravity source. For systems whose low-order heliocentric elements describe a barycenter (Earth-Moon, Jupiter and its modelled moons, Saturn-Titan, and Neptune-Triton), the primary is displaced by the modelled satellites' mass-weighted states. `getEphemerisTargetStateAtTt()` retains the pipeline target convention above. This prevents a system barycenter from being combined with the primary body's GM while its satellites are also applied independently.
 
 ## Dynamics reference frames
 
@@ -50,6 +53,10 @@ A `SimulationState` at a timestamp is a post-event state: impulses scheduled at 
 - backward propagation reverses impulses in `(targetTime, currentTime]`
 
 This half-open convention prevents a maneuver at a chained propagation or trajectory-sample boundary from being applied twice. Reversing an impulse restores both its velocity change and its Tsiolkovsky mass change when an Isp is supplied.
+
+`simulateTrajectory` returns the union of the regular sampling grid and each unique impulse timestamp inside the propagation interval. Impulse-time samples are post-event states, and regular plus impulse samples share the 100,001-point total safety limit.
+
+The core simulator owns event timestamps exactly. The Mission Workbench additionally treats UI nodes within `1e-6 s` of the mission Epoch as Epoch nodes, folds them once into the post-event initial state, and omits them from subsequent Worker commands. Nodes outside that UI tolerance remain ordinary future impulses.
 
 Propulsion command modes have distinct meanings:
 

@@ -1,5 +1,5 @@
 import { CELESTIAL_BODIES, DEFAULT_SIMULATION_BODIES, type BodyId } from "../constants/planetaryConstants.js";
-import { getBodyStatesAtTt } from "../ephemeris/planetEphemeris.js";
+import { getBodyCenterStatesAtTt } from "../ephemeris/planetEphemeris.js";
 import { add, normalize, scale } from "../math/vector3.js";
 import type { Vector3 } from "../math/vector3.js";
 import {
@@ -19,6 +19,9 @@ import {
   type SpacecraftState,
   type TrajectoryPoint
 } from "./types.js";
+import { MAX_TRAJECTORY_SAMPLE_COUNT } from "./trajectoryLimits.js";
+
+export { MAX_TRAJECTORY_SAMPLE_COUNT } from "./trajectoryLimits.js";
 
 const DEFAULT_INTEGRATOR_TUNING: IntegratorTuning = {
   absTolerance: 1e-3,
@@ -155,7 +158,6 @@ function validateBodyStates(bodyStates: ReturnType<BodyStateProvider>, requested
 
 export class SolarSystemSimulator {
   private readonly options: NormalizedSimulatorOptions;
-  private static readonly IMPULSE_TIME_EPSILON_SECONDS = 1e-6;
 
   constructor(options: SimulatorOptions) {
     if (options.gravitationalBodies.length === 0) {
@@ -203,7 +205,7 @@ export class SolarSystemSimulator {
       includeJ2: options.includeJ2 ?? false,
       j2PoleDirections,
       integrator,
-      bodyStateProvider: options.bodyStateProvider ?? getBodyStatesAtTt
+      bodyStateProvider: options.bodyStateProvider ?? getBodyCenterStatesAtTt
     };
   }
 
@@ -277,19 +279,42 @@ export class SolarSystemSimulator {
       throw new Error("sampleIntervalSeconds must be > 0");
     }
 
+    const trajectoryEndTime = initialState.ttSecondsSinceJ2000 + horizonSeconds;
+    if (!Number.isFinite(trajectoryEndTime)) {
+      throw new Error("trajectory end time must be finite");
+    }
+    const totalSteps = Math.ceil(horizonSeconds / sampleIntervalSeconds);
+    if (!Number.isSafeInteger(totalSteps) || totalSteps + 1 > MAX_TRAJECTORY_SAMPLE_COUNT) {
+      throw new Error(`trajectory must contain at most ${MAX_TRAJECTORY_SAMPLE_COUNT} samples`);
+    }
+
+    const sampleTimes = new Set<number>([initialState.ttSecondsSinceJ2000]);
+    for (let step = 1; step <= totalSteps; step += 1) {
+      const elapsed = Math.min(step * sampleIntervalSeconds, horizonSeconds);
+      sampleTimes.add(initialState.ttSecondsSinceJ2000 + elapsed);
+    }
+    for (const command of commands) {
+      if (
+        command.mode === "impulse" &&
+        command.startTime > initialState.ttSecondsSinceJ2000 &&
+        command.startTime <= trajectoryEndTime
+      ) {
+        sampleTimes.add(command.startTime);
+      }
+    }
+    if (sampleTimes.size > MAX_TRAJECTORY_SAMPLE_COUNT) {
+      throw new Error(`trajectory must contain at most ${MAX_TRAJECTORY_SAMPLE_COUNT} samples including impulses`);
+    }
+
+    const orderedSampleTimes = [...sampleTimes].sort((left, right) => left - right);
     const points: TrajectoryPoint[] = [
       {
         ttSecondsSinceJ2000: initialState.ttSecondsSinceJ2000,
         spacecraft: { ...initialState.spacecraft }
       }
     ];
-
     let current = initialState;
-    const totalSteps = Math.ceil(horizonSeconds / sampleIntervalSeconds);
-
-    for (let step = 1; step <= totalSteps; step += 1) {
-      const elapsed = Math.min(step * sampleIntervalSeconds, horizonSeconds);
-      const sampleTime = initialState.ttSecondsSinceJ2000 + elapsed;
+    for (const sampleTime of orderedSampleTimes.slice(1)) {
       current = this.simulateToTime(current, sampleTime, commands);
       points.push({
         ttSecondsSinceJ2000: current.ttSecondsSinceJ2000,
@@ -461,7 +486,7 @@ export class SolarSystemSimulator {
         continue;
       }
 
-      if (Math.abs(command.startTime - state.ttSecondsSinceJ2000) > SolarSystemSimulator.IMPULSE_TIME_EPSILON_SECONDS) {
+      if (command.startTime !== state.ttSecondsSinceJ2000) {
         continue;
       }
 

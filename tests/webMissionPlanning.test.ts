@@ -1,9 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PropulsionCommand } from "../src/dynamics/types.js";
-import { commandsFromManeuverNodes, createManeuverNodesFromCommands } from "../clients/web/src/maneuverNodes.js";
+import {
+  commandsFromManeuverNodes,
+  createManeuverNodesFromCommands,
+  isManeuverAtMissionEpoch,
+  MISSION_EPOCH_NODE_TOLERANCE_SECONDS
+} from "../clients/web/src/maneuverNodes.js";
 import { searchClosestHohmannWindow } from "../clients/web/src/hohmannWindow.js";
 
 describe("web maneuver nodes", () => {
+  it("classifies mission-epoch nodes on both sides of the documented tolerance", () => {
+    const epoch = 1_000;
+    expect(isManeuverAtMissionEpoch(epoch, epoch)).toBe(true);
+    expect(isManeuverAtMissionEpoch(epoch + MISSION_EPOCH_NODE_TOLERANCE_SECONDS, epoch)).toBe(true);
+    expect(isManeuverAtMissionEpoch(epoch - MISSION_EPOCH_NODE_TOLERANCE_SECONDS * 0.9, epoch)).toBe(true);
+    expect(isManeuverAtMissionEpoch(epoch + MISSION_EPOCH_NODE_TOLERANCE_SECONDS * 1.1, epoch)).toBe(false);
+  });
+
   it("turns impulsive planner commands into editable nodes and preserves the next id", () => {
     const commands: PropulsionCommand[] = [
       {

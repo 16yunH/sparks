@@ -10,5 +10,12 @@
     "skipLibCheck": false,
     "types": ["vite/client"]
   },
-  "include": ["src/main.ts", "src/runtime.ts", "src/predictionProtocol.ts", "src/trajectorySampling.ts"]
+  "include": [
+    "src/main.ts",
+    "src/runtime.ts",
+    "src/latestPredictionCoordinator.ts",
+    "src/predictionProtocol.ts",
+    "src/timeInputs.ts",
+    "src/trajectorySampling.ts"
+  ]
 }

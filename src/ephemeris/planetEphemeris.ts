@@ -1,5 +1,5 @@
 import { ASTRONOMICAL_UNIT_METERS, CELESTIAL_BODIES, type BodyId } from "../constants/planetaryConstants.js";
-import { add } from "../math/vector3.js";
+import { add, scale, subtract, type Vector3 } from "../math/vector3.js";
 import type { KinematicState } from "../types/kinematics.js";
 import { propagateOrbitalState, type OrbitalElements } from "./kepler.js";
 import { assertCompleteBodyRecord } from "./pipeline/types.js";
@@ -78,7 +78,77 @@ const ORBITAL_MODELS: Partial<Record<BodyId, OrbitalElements>> = {
   triton: buildMoonElements("neptune", 354_759_000, 0.000016, 156.865, 0, 0, 45)
 };
 
-function resolveBodyState(
+/**
+ * The low-order heliocentric elements above locate planetary-system
+ * barycenters. These satellites are also modelled explicitly, so the primary
+ * body must be displaced from that barycenter before the states are used as
+ * independent gravity sources.
+ */
+const MODELED_SATELLITES_BY_PRIMARY: Partial<Record<BodyId, readonly BodyId[]>> = {
+  earth: ["moon"],
+  jupiter: ["io", "europa", "ganymede", "callisto"],
+  saturn: ["titan"],
+  neptune: ["triton"]
+};
+
+function assertFiniteEpoch(ttSecondsSinceJ2000: number): void {
+  if (!Number.isFinite(ttSecondsSinceJ2000)) {
+    throw new Error("ttSecondsSinceJ2000 must be finite");
+  }
+}
+
+function zeroState(): KinematicState {
+  return {
+    position: { x: 0, y: 0, z: 0 },
+    velocity: { x: 0, y: 0, z: 0 }
+  };
+}
+
+function propagateRelativeState(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
+  const orbitalElements = ORBITAL_MODELS[bodyId];
+  if (!orbitalElements) {
+    throw new Error(`No orbital model registered for body: ${bodyId}`);
+  }
+
+  const centralBodyConstant = CELESTIAL_BODIES[orbitalElements.centralBodyId];
+  const bodyConstant = CELESTIAL_BODIES[bodyId];
+  const modeledSatelliteMu =
+    orbitalElements.centralBodyId === "sun"
+      ? (MODELED_SATELLITES_BY_PRIMARY[bodyId] ?? []).reduce(
+          (sum, satelliteId) => sum + CELESTIAL_BODIES[satelliteId].mu,
+          0
+        )
+      : 0;
+  return propagateOrbitalState(
+    orbitalElements,
+    ttSecondsSinceJ2000,
+    centralBodyConstant.mu + bodyConstant.mu + modeledSatelliteMu
+  );
+}
+
+function primaryOffsetFromSystemBarycenter(primaryBodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
+  const satelliteIds = MODELED_SATELLITES_BY_PRIMARY[primaryBodyId] ?? [];
+  if (satelliteIds.length === 0) {
+    return zeroState();
+  }
+
+  const totalMu =
+    CELESTIAL_BODIES[primaryBodyId].mu +
+    satelliteIds.reduce((sum, satelliteId) => sum + CELESTIAL_BODIES[satelliteId].mu, 0);
+  let weightedPosition: Vector3 = { x: 0, y: 0, z: 0 };
+  let weightedVelocity: Vector3 = { x: 0, y: 0, z: 0 };
+
+  for (const satelliteId of satelliteIds) {
+    const relativeState = propagateRelativeState(satelliteId, ttSecondsSinceJ2000);
+    const massFraction = CELESTIAL_BODIES[satelliteId].mu / totalMu;
+    weightedPosition = add(weightedPosition, scale(relativeState.position, massFraction));
+    weightedVelocity = add(weightedVelocity, scale(relativeState.velocity, massFraction));
+  }
+
+  return { position: weightedPosition, velocity: weightedVelocity };
+}
+
+function resolveBodyCenterState(
   bodyId: BodyId,
   ttSecondsSinceJ2000: number,
   cache: Partial<Record<BodyId, KinematicState>>
@@ -89,10 +159,7 @@ function resolveBodyState(
   }
 
   if (bodyId === "sun") {
-    const sunState: KinematicState = {
-      position: { x: 0, y: 0, z: 0 },
-      velocity: { x: 0, y: 0, z: 0 }
-    };
+    const sunState = zeroState();
     cache.sun = sunState;
     return sunState;
   }
@@ -102,20 +169,19 @@ function resolveBodyState(
     throw new Error(`No orbital model registered for body: ${bodyId}`);
   }
 
-  const centralBodyConstant = CELESTIAL_BODIES[orbitalElements.centralBodyId];
-  const bodyConstant = CELESTIAL_BODIES[bodyId];
-  const relativeState = propagateOrbitalState(
-    orbitalElements,
-    ttSecondsSinceJ2000,
-    centralBodyConstant.mu + bodyConstant.mu
-  );
+  const relativeState = propagateRelativeState(bodyId, ttSecondsSinceJ2000);
 
   if (orbitalElements.centralBodyId === "sun") {
-    cache[bodyId] = relativeState;
-    return relativeState;
+    const barycenterOffset = primaryOffsetFromSystemBarycenter(bodyId, ttSecondsSinceJ2000);
+    const bodyCenterState = {
+      position: subtract(relativeState.position, barycenterOffset.position),
+      velocity: subtract(relativeState.velocity, barycenterOffset.velocity)
+    };
+    cache[bodyId] = bodyCenterState;
+    return bodyCenterState;
   }
 
-  const parentState = resolveBodyState(orbitalElements.centralBodyId, ttSecondsSinceJ2000, cache);
+  const parentState = resolveBodyCenterState(orbitalElements.centralBodyId, ttSecondsSinceJ2000, cache);
   const absoluteState: KinematicState = {
     position: add(parentState.position, relativeState.position),
     velocity: add(parentState.velocity, relativeState.velocity)
@@ -125,23 +191,65 @@ function resolveBodyState(
   return absoluteState;
 }
 
-export function getBodyStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
-  return resolveBodyState(bodyId, ttSecondsSinceJ2000, {});
+/** Returns the physical center of the requested body in Sun-centered ECLIPJ2000 axes. */
+export function getBodyCenterStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
+  assertFiniteEpoch(ttSecondsSinceJ2000);
+  return resolveBodyCenterState(bodyId, ttSecondsSinceJ2000, {});
 }
 
-export function getBodyStatesAtTt<const TBodyIds extends readonly BodyId[]>(
+/**
+ * Backwards-compatible name for the physical body-center state. Prefer the
+ * explicit `getBodyCenterStateAtTt` in new code.
+ */
+export function getBodyStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
+  return getBodyCenterStateAtTt(bodyId, ttSecondsSinceJ2000);
+}
+
+/**
+ * Returns the target semantics used by the ephemeris pipeline: primary
+ * planets are planetary-system barycenters; natural satellites are body
+ * centers. This matches the declared Horizons/SPICE dataset contract.
+ */
+export function getEphemerisTargetStateAtTt(bodyId: BodyId, ttSecondsSinceJ2000: number): KinematicState {
+  assertFiniteEpoch(ttSecondsSinceJ2000);
+  if (bodyId === "sun") {
+    return zeroState();
+  }
+
+  const orbitalElements = ORBITAL_MODELS[bodyId];
+  if (!orbitalElements) {
+    throw new Error(`No orbital model registered for body: ${bodyId}`);
+  }
+
+  if (orbitalElements.centralBodyId === "sun") {
+    return propagateRelativeState(bodyId, ttSecondsSinceJ2000);
+  }
+
+  return getBodyCenterStateAtTt(bodyId, ttSecondsSinceJ2000);
+}
+
+export function getBodyCenterStatesAtTt<const TBodyIds extends readonly BodyId[]>(
   ttSecondsSinceJ2000: number,
   bodyIds: TBodyIds
 ): Record<TBodyIds[number], KinematicState> {
+  assertFiniteEpoch(ttSecondsSinceJ2000);
   type RequestedBodyId = TBodyIds[number];
   const cache: Partial<Record<BodyId, KinematicState>> = {};
   const result: Partial<Record<RequestedBodyId, KinematicState>> = {};
 
   for (const bodyId of bodyIds) {
     const requestedBodyId = bodyId as RequestedBodyId;
-    result[requestedBodyId] = resolveBodyState(bodyId, ttSecondsSinceJ2000, cache);
+    result[requestedBodyId] = resolveBodyCenterState(bodyId, ttSecondsSinceJ2000, cache);
   }
 
   assertCompleteBodyRecord(result, bodyIds as readonly RequestedBodyId[], "Analytical ephemeris state record");
   return result;
+}
+
+/** Backwards-compatible batch name for physical body-center states. */
+export function getBodyStatesAtTt<const TBodyIds extends readonly BodyId[]>(
+  ttSecondsSinceJ2000: number,
+  bodyIds: TBodyIds
+): Record<TBodyIds[number], KinematicState> {
+  return getBodyCenterStatesAtTt(ttSecondsSinceJ2000, bodyIds);
 }

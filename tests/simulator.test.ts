@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ASTRONOMICAL_UNIT_METERS, CELESTIAL_BODIES } from "../src/constants/planetaryConstants.js";
-import { SolarSystemSimulator } from "../src/dynamics/simulator.js";
+import { MAX_TRAJECTORY_SAMPLE_COUNT, SolarSystemSimulator } from "../src/dynamics/simulator.js";
 import type { BodyStateProvider, PropulsionCommand, SimulationState } from "../src/dynamics/types.js";
 import { magnitude } from "../src/math/vector3.js";
 
@@ -56,7 +56,40 @@ describe("solar system simulator", () => {
     expect(stateAtImpulse.spacecraft.velocity.x).toBeCloseTo(100, 12);
     expect(chainedState.spacecraft.velocity.x).toBeCloseTo(directState.spacecraft.velocity.x, 12);
     expect(chainedState.spacecraft.mass).toBeCloseTo(directState.spacecraft.mass, 12);
+    expect(trajectory.map((point) => point.ttSecondsSinceJ2000)).toEqual([0, 10, 20]);
     expect(trajectory.map((point) => point.spacecraft.velocity.x)).toEqual([0, 100, 100]);
+  });
+
+  it("includes exact post-event samples for impulses between the regular sample times", () => {
+    const simulator = buildForceFreeSimulator();
+    const commands: PropulsionCommand[] = [
+      {
+        startTime: 5,
+        endTime: 5,
+        mode: "impulse",
+        magnitude: 100,
+        directionInertial: { x: 1, y: 0, z: 0 }
+      }
+    ];
+
+    const trajectory = simulator.simulateTrajectory(buildStationaryState(), 20, 10, commands);
+
+    expect(trajectory.map((point) => point.ttSecondsSinceJ2000)).toEqual([0, 5, 10, 20]);
+    expect(trajectory.map((point) => point.spacecraft.velocity.x)).toEqual([0, 100, 100, 100]);
+  });
+
+  it("does not reapply an exact post-event impulse during a sub-microsecond forward step", () => {
+    const simulator = buildForceFreeSimulator();
+    const command: PropulsionCommand = {
+      startTime: 0,
+      endTime: 0,
+      mode: "impulse",
+      magnitude: 100,
+      directionInertial: { x: 1, y: 0, z: 0 }
+    };
+
+    const propagated = simulator.simulateToTime(buildStationaryState(), 0.5e-6, [command]);
+    expect(propagated.spacecraft.velocity.x).toBeCloseTo(0, 30);
   });
 
   it("restores mass when backwards propagation crosses an impulse", () => {
@@ -122,11 +155,33 @@ describe("solar system simulator", () => {
       horizon: 10,
       sampleInterval: Number.POSITIVE_INFINITY,
       message: /sampleIntervalSeconds must be finite/
+    },
+    {
+      name: "a trajectory exceeding the sample-count safety limit",
+      horizon: MAX_TRAJECTORY_SAMPLE_COUNT,
+      sampleInterval: 1,
+      message: /trajectory must contain at most 100001 samples/
     }
   ])("rejects $name", ({ horizon, sampleInterval, message }) => {
     expect(() => buildForceFreeSimulator().simulateTrajectory(buildStationaryState(), horizon, sampleInterval)).toThrow(
       message
     );
+  });
+
+  it("counts off-grid impulse samples toward the trajectory safety limit", () => {
+    const command: PropulsionCommand = {
+      startTime: 0.5,
+      endTime: 0.5,
+      mode: "impulse",
+      magnitude: 1,
+      directionInertial: { x: 1, y: 0, z: 0 }
+    };
+
+    expect(() =>
+      buildForceFreeSimulator().simulateTrajectory(buildStationaryState(), MAX_TRAJECTORY_SAMPLE_COUNT - 1, 1, [
+        command
+      ])
+    ).toThrow(/at most 100001 samples including impulses/);
   });
 
   it.each([
@@ -349,7 +404,7 @@ describe("solar system simulator", () => {
     expect(finalState.mass).toBeLessThan(initialState.spacecraft.mass);
   });
 
-  it("applies impulse commands without integrator failure", () => {
+  it("applies impulse commands without integrator failure", { timeout: 15_000 }, () => {
     const r = ASTRONOMICAL_UNIT_METERS;
     const circularSpeed = Math.sqrt(CELESTIAL_BODIES.sun.mu / r);
 

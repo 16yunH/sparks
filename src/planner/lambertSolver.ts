@@ -1,4 +1,5 @@
 import { cross, dot, magnitude, scale, subtract, type Vector3 } from "../math/vector3.js";
+import { stumpffC, stumpffS } from "./universalVariables.js";
 
 export interface LambertSolverOptions {
   prograde?: boolean;
@@ -77,34 +78,6 @@ function normalizeOptions(options: LambertSolverOptions): Required<LambertSolver
 
 function clamp(value: number, lower: number, upper: number): number {
   return Math.max(lower, Math.min(upper, value));
-}
-
-function stumpffC(z: number): number {
-  if (z > 1e-10) {
-    const sqrtZ = Math.sqrt(z);
-    return (1 - Math.cos(sqrtZ)) / z;
-  }
-
-  if (z < -1e-10) {
-    const sqrtNegZ = Math.sqrt(-z);
-    return (Math.cosh(sqrtNegZ) - 1) / -z;
-  }
-
-  return 0.5;
-}
-
-function stumpffS(z: number): number {
-  if (z > 1e-10) {
-    const sqrtZ = Math.sqrt(z);
-    return (sqrtZ - Math.sin(sqrtZ)) / (sqrtZ * sqrtZ * sqrtZ);
-  }
-
-  if (z < -1e-10) {
-    const sqrtNegZ = Math.sqrt(-z);
-    return (Math.sinh(sqrtNegZ) - sqrtNegZ) / (sqrtNegZ * sqrtNegZ * sqrtNegZ);
-  }
-
-  return 1 / 6;
 }
 
 function computeTransferAngle(r1: Vector3, r2: Vector3, prograde: boolean): number {

@@ -4,22 +4,36 @@ import { ASTRONOMICAL_UNIT_METERS, CELESTIAL_BODIES, type BodyId } from "../../.
 import { SolarSystemSimulator } from "../../../src/dynamics/simulator.js";
 import type { PropulsionCommand, SimulationState, TrajectoryPoint } from "../../../src/dynamics/types.js";
 import { getBodyStateAtTt } from "../../../src/ephemeris/planetEphemeris.js";
-import { distance, magnitude, normalize, type Vector3 } from "../../../src/math/vector3.js";
+import { distance, magnitude, normalize, scale, subtract, type Vector3 } from "../../../src/math/vector3.js";
 import {
-  convertBurnPlanToImpulsiveCommands,
-  planHohmannTransferFromAbsoluteStates,
-  planLambertTransferFromAbsoluteStates
-} from "../../../src/planner/maneuverPlanner.js";
+  createDefaultMissionDocument,
+  encodeMissionDocument,
+  parseMissionDocumentJson,
+  type MissionDocumentV1,
+  type MissionManeuverV1
+} from "../../../src/mission/missionDocument.js";
+import { MissionSession } from "../../../src/mission/missionSession.js";
+import { planHohmannTransferFromAbsoluteStates } from "../../../src/planner/maneuverPlanner.js";
+import {
+  EARTH_MARS_MISSION_LIMITS,
+  planEarthMarsMission,
+  type EarthMarsMissionPlan
+} from "../../../src/planner/earthMarsMission.js";
 import { ttSecondsSinceJ2000ToUtcDate, utcDateToTtSecondsSinceJ2000 } from "../../../src/time/timeScales.js";
 import { searchClosestHohmannWindow } from "./hohmannWindow.js";
 import {
+  createLatestPredictionCoordinator,
+  type PredictionRequestInput,
+  type PredictionWorkerPort
+} from "./latestPredictionCoordinator.js";
+import {
   commandsFromManeuverNodes,
-  createManeuverNodesFromCommands,
+  isManeuverAtMissionEpoch,
   normalizeManeuverDirection,
-  type ManeuverNode,
-  type ManeuverSource
+  type ManeuverNode
 } from "./maneuverNodes.js";
-import type { WorkerPredictRequest, WorkerPredictResponse } from "./predictionProtocol.js";
+import type { WorkerPredictResponse, WorkerSeekRequest, WorkerSeekResponse } from "./predictionProtocol.js";
+import { resolveTtSecondsFromDatetimeLocalInput, toDatetimeLocalValue } from "./timeInputs.js";
 import { sampleTrajectoryAtTime } from "./trajectorySampling.js";
 
 const SCENE_UNITS_PER_AU = 120;
@@ -33,6 +47,14 @@ const MIN_SPACECRAFT_VISUAL_OFFSET = 1.4;
 const HOHMANN_WINDOW_SEARCH_DAYS = 900;
 const HOHMANN_WINDOW_STEP_SECONDS = 86400;
 const HOHMANN_PHASE_TOLERANCE_RADIANS = (2 * Math.PI) / 180;
+const DAY_SECONDS = 86_400;
+const MIN_TRANSFER_DAYS = EARTH_MARS_MISSION_LIMITS.minTimeOfFlightSeconds / DAY_SECONDS;
+const MAX_TRANSFER_DAYS = EARTH_MARS_MISSION_LIMITS.maxTimeOfFlightSeconds / DAY_SECONDS;
+const STANDARD_GRAVITY_METERS_PER_SECOND_SQUARED = 9.80665;
+const LOCAL_DRAFT_KEY = "sparks.mission-workbench.v0.2.draft.v2";
+const MAX_MISSION_FILE_BYTES = 1_000_000;
+const MARS_DESIGN_SOI_KILOMETERS = 577_000;
+const MAX_TOASTS = 3;
 
 const PLANET_RENDER_CONFIG: Array<{ id: BodyId; radius: number; color: number }> = [
   { id: "mercury", radius: 0.64, color: 0xc7b08d },
@@ -63,6 +85,23 @@ interface DragState {
   initialMagnitude: number;
 }
 
+interface MissionMetrics {
+  totalDeltaVMetersPerSecond: number;
+  finalMassKilograms: number;
+  c3SquareKilometersPerSquareSecond: number;
+  arrivalVInfinityMetersPerSecond: number;
+  arrivalCaptureBudgetMetersPerSecond: number;
+  arrivalCaptureIspSeconds: number;
+  missDistanceKilometers?: number;
+}
+
+interface MissionEvent {
+  id: string;
+  title: string;
+  detail: string;
+  ttSecondsSinceJ2000: number;
+}
+
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 
 const playPauseButton = document.getElementById("playPauseButton") as HTMLButtonElement;
@@ -83,17 +122,64 @@ const lambertDays = document.getElementById("lambertDays") as HTMLInputElement;
 const lambertDaysValue = document.getElementById("lambertDaysValue") as HTMLSpanElement;
 const lambertRetrograde = document.getElementById("lambertRetrograde") as HTMLInputElement;
 const lambertDirectionValue = document.getElementById("lambertDirectionValue") as HTMLSpanElement;
+const missionNameInput = document.getElementById("missionNameInput") as HTMLInputElement;
+const originSelect = document.getElementById("originSelect") as HTMLSelectElement;
+const targetSelect = document.getElementById("targetSelect") as HTMLSelectElement;
+const departureAltitudeInput = document.getElementById("departureAltitudeInput") as HTMLInputElement;
+const arrivalAltitudeInput = document.getElementById("arrivalAltitudeInput") as HTMLInputElement;
+const wetMassInput = document.getElementById("wetMassInput") as HTMLInputElement;
+const dryMassInput = document.getElementById("dryMassInput") as HTMLInputElement;
+const ispInput = document.getElementById("ispInput") as HTMLInputElement;
+const transferDaysInput = document.getElementById("transferDaysInput") as HTMLInputElement;
+lambertDays.min = String(MIN_TRANSFER_DAYS);
+lambertDays.max = String(MAX_TRANSFER_DAYS);
+transferDaysInput.min = String(MIN_TRANSFER_DAYS);
+transferDaysInput.max = String(MAX_TRANSFER_DAYS);
+const newMissionButton = document.getElementById("newMissionButton") as HTMLButtonElement;
+const importMissionButton = document.getElementById("importMissionButton") as HTMLButtonElement;
+const importMissionInput = document.getElementById("importMissionInput") as HTMLInputElement;
+const exportMissionButton = document.getElementById("exportMissionButton") as HTMLButtonElement;
+const undoButton = document.getElementById("undoButton") as HTMLButtonElement;
+const redoButton = document.getElementById("redoButton") as HTMLButtonElement;
+const documentState = document.getElementById("documentState") as HTMLDivElement;
+const saveState = document.getElementById("saveState") as HTMLSpanElement;
+const sceneLoading = document.getElementById("sceneLoading") as HTMLDivElement;
+const metricTotalDeltaV = document.getElementById("metricTotalDeltaV") as HTMLSpanElement;
+const metricFinalMass = document.getElementById("metricFinalMass") as HTMLSpanElement;
+const metricC3 = document.getElementById("metricC3") as HTMLSpanElement;
+const metricArrivalVInfinity = document.getElementById("metricArrivalVInfinity") as HTMLSpanElement;
+const metricMissDistance = document.getElementById("metricMissDistance") as HTMLSpanElement;
+const metricStatus = document.getElementById("metricStatus") as HTMLSpanElement;
+const eventTimeline = document.getElementById("eventTimeline") as HTMLOListElement;
+const eventCount = document.getElementById("eventCount") as HTMLSpanElement;
+const maneuverNodeList = document.getElementById("maneuverNodeList") as HTMLDivElement;
+const addManeuverNodeButton = document.getElementById("addManeuverNodeButton") as HTMLButtonElement;
+const maneuverInspector = document.getElementById("maneuverInspector") as HTMLFormElement;
+const selectedNodeName = document.getElementById("selectedNodeName") as HTMLSpanElement;
+const nodeTimeInput = document.getElementById("nodeTimeInput") as HTMLInputElement;
+const nodeDeltaVInput = document.getElementById("nodeDeltaVInput") as HTMLInputElement;
+const nodeIspInput = document.getElementById("nodeIspInput") as HTMLInputElement;
+const nodeDirectionX = document.getElementById("nodeDirectionX") as HTMLInputElement;
+const nodeDirectionY = document.getElementById("nodeDirectionY") as HTMLInputElement;
+const nodeDirectionZ = document.getElementById("nodeDirectionZ") as HTMLInputElement;
+const deleteManeuverNodeButton = document.getElementById("deleteManeuverNodeButton") as HTMLButtonElement;
+const missionTimeline = document.getElementById("missionTimeline") as HTMLInputElement;
+const timelineStartLabel = document.getElementById("timelineStartLabel") as HTMLSpanElement;
+const timelineCurrentLabel = document.getElementById("timelineCurrentLabel") as HTMLSpanElement;
+const timelineEndLabel = document.getElementById("timelineEndLabel") as HTMLSpanElement;
+const timelineMarkers = document.getElementById("timelineMarkers") as HTMLDivElement;
+const simulationClock = document.getElementById("simulationClock") as HTMLSpanElement;
+const toastRegion = document.getElementById("toastRegion") as HTMLDivElement;
 
-const simulator = new SolarSystemSimulator({
+let simulator = new SolarSystemSimulator({
   gravitationalBodies: ["sun", "earth", "mars"]
 });
 
 const predictionWorker = new Worker(new URL("./trajectoryPredictor.worker.ts", import.meta.url), {
   type: "module"
 });
-
-window.addEventListener("beforeunload", () => {
-  predictionWorker.terminate();
+const timelineSeekWorker = new Worker(new URL("./trajectoryPredictor.worker.ts", import.meta.url), {
+  type: "module"
 });
 
 function clamp(value: number, lower: number, upper: number): number {
@@ -137,23 +223,118 @@ let warpFactor = Number.parseFloat(warpSelect.value);
 let maneuverNodes: ManeuverNode[] = [];
 let plannedCommands: PropulsionCommand[] = [];
 let prediction: TrajectoryPoint[] = [];
+let plannedTrajectory: EarthMarsMissionPlan["trajectorySamples"] = [];
+let latestMissionPlan: EarthMarsMissionPlan | null = null;
+let latestMissionMetrics: MissionMetrics | null = null;
+let selectedNodeId: string | null = null;
 let predictionSourceRequestId = 0;
-let predictionRefreshAt = Number.NEGATIVE_INFINITY;
+let latestPredictionRequestId = 0;
+let latestTimelineSeekRequestId = 0;
+let timelineSeekPredictionContextId = 0;
 let bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
 let nextNodeId = 1;
-
-let predictionRequestSequence = 0;
-let predictionInFlight = false;
-let queuedPredictionPayload: WorkerPredictRequest | null = null;
 
 let dragState: DragState | null = null;
 let lastDragMutationTimestamp = 0;
 let maneuverVisualRefreshPending = false;
 
-function buildInitialState(epochUtc: Date): SimulationState {
+const predictionWorkerPort: PredictionWorkerPort = {
+  postMessage(request) {
+    predictionWorker.postMessage(request);
+  },
+  subscribe(handlers) {
+    const handleMessage = (event: MessageEvent<WorkerPredictResponse>) => handlers.onMessage(event.data);
+    const handleError = () => handlers.onFatalError();
+    predictionWorker.addEventListener("message", handleMessage);
+    predictionWorker.addEventListener("error", handleError);
+    return () => {
+      predictionWorker.removeEventListener("message", handleMessage);
+      predictionWorker.removeEventListener("error", handleError);
+    };
+  }
+};
+
+const predictionCoordinator = createLatestPredictionCoordinator(predictionWorkerPort, {
+  onPending(requestId) {
+    latestPredictionRequestId = requestId;
+    if (latestMissionMetrics !== null) {
+      delete latestMissionMetrics.missDistanceKilometers;
+      updateMetricsDashboard();
+    }
+  },
+  onResult(message) {
+    prediction = message.trajectory;
+    predictionSourceRequestId = message.requestId;
+    updatePredictionLine();
+    scheduleManeuverVisualRefresh();
+    updateLambertPropagationValidation();
+    sceneLoading.classList.add("is-hidden");
+  },
+  onError(message) {
+    setPlanStatus(`轨迹预测失败: ${message.error}`, true);
+    sceneLoading.classList.add("is-hidden");
+  },
+  onFatalError() {
+    setPlanStatus("轨迹预测 Worker 已停止，请刷新页面重试", true);
+    sceneLoading.classList.add("is-hidden");
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  predictionCoordinator.dispose();
+  predictionWorker.terminate();
+  timelineSeekWorker.terminate();
+});
+
+timelineSeekWorker.addEventListener("message", (event: MessageEvent<WorkerSeekResponse>) => {
+  const message = event.data;
+  if (
+    message.requestId !== latestTimelineSeekRequestId ||
+    timelineSeekPredictionContextId !== latestPredictionRequestId
+  ) {
+    return;
+  }
+  if (message.type === "seek-error") {
+    setPlanStatus(`时间线跳转失败: ${message.error}`, true);
+    return;
+  }
+  simState = cloneSimulationState(message.state);
+  bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
+  updateTimelineReadout();
+  scheduleManeuverVisualRefresh();
+  setPlanStatus(`已跳转到 ${ttSecondsSinceJ2000ToUtcDate(message.state.ttSecondsSinceJ2000).toISOString()}`);
+});
+
+timelineSeekWorker.addEventListener("error", () => {
+  setPlanStatus("时间线传播 Worker 已停止，请刷新页面重试", true);
+});
+
+function loadInitialMissionDocument(): MissionDocumentV1 {
+  const storedDraft = window.localStorage.getItem(LOCAL_DRAFT_KEY);
+  if (storedDraft === null) {
+    return createDefaultMissionDocument();
+  }
+  try {
+    const document = parseMissionDocumentJson(storedDraft);
+    recreatePersistedEarthMarsPlan(document);
+    return document;
+  } catch (error) {
+    console.warn("Ignoring invalid Sparks local draft", error);
+    window.localStorage.removeItem(LOCAL_DRAFT_KEY);
+    return createDefaultMissionDocument();
+  }
+}
+
+const missionSession = new MissionSession(loadInitialMissionDocument());
+
+function buildInitialState(
+  epochUtc: Date,
+  parkingAltitudeMeters = missionSession.document.departure.parkingAltitudeMeters,
+  massKilograms = missionSession.document.spacecraft.initialMassKilograms
+): SimulationState {
   const ttSecondsSinceJ2000 = utcDateToTtSecondsSinceJ2000(epochUtc);
   const earthState = getBodyStateAtTt("earth", ttSecondsSinceJ2000);
-  const radius = CELESTIAL_BODIES.earth.radius + 450_000;
+  const radius = CELESTIAL_BODIES.earth.radius + parkingAltitudeMeters;
   const circularSpeed = Math.sqrt(CELESTIAL_BODIES.earth.mu / radius);
 
   return {
@@ -169,16 +350,279 @@ function buildInitialState(epochUtc: Date): SimulationState {
         y: earthState.velocity.y + circularSpeed,
         z: earthState.velocity.z
       },
-      mass: 13_000
+      mass: massKilograms
     }
   };
 }
 
-let simState = buildInitialState(new Date("2026-04-16T00:00:00Z"));
+let simState = buildInitialState(ttSecondsSinceJ2000ToUtcDate(missionSession.document.epoch.ttSecondsSinceJ2000));
+let missionInitialState = cloneSimulationState(simState);
 
-function toDatetimeLocalValue(date: Date): string {
-  const offsetMs = date.getTimezoneOffset() * 60_000;
-  return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
+function readMissionEpochFromUi(): number {
+  const currentEpoch = missionSession.document.epoch.ttSecondsSinceJ2000;
+  return resolveTtSecondsFromDatetimeLocalInput(epochInput.value, currentEpoch, "出发 Epoch");
+}
+
+function readFiniteInput(input: HTMLInputElement, label: string): number {
+  const value = Number.parseFloat(input.value);
+  if (!Number.isFinite(value)) {
+    throw new Error(`${label} 必须是有效数字`);
+  }
+  return value;
+}
+
+function formatCompactNumber(value: number, maximumFractionDigits = 2): string {
+  return new Intl.NumberFormat("zh-CN", {
+    maximumFractionDigits,
+    minimumFractionDigits: 0
+  }).format(value);
+}
+
+function formatMissionElapsed(seconds: number): string {
+  const bounded = Math.max(0, Math.round(seconds));
+  const days = Math.floor(bounded / DAY_SECONDS);
+  const hours = Math.floor((bounded % DAY_SECONDS) / 3600);
+  const minutes = Math.floor((bounded % 3600) / 60);
+  const remainingSeconds = bounded % 60;
+  return `T+${String(days).padStart(3, "0")}:${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
+}
+
+function setPlanStatus(message: string, isError = false): void {
+  planStatus.textContent = message;
+  planStatus.classList.toggle("is-error", isError);
+}
+
+function showToast(message: string, isError = false): void {
+  const toast = document.createElement("div");
+  toast.className = `toast${isError ? " is-error" : ""}`;
+  toast.textContent = message;
+  toastRegion.append(toast);
+  while (toastRegion.childElementCount > MAX_TOASTS) {
+    toastRegion.firstElementChild?.remove();
+  }
+  window.setTimeout(() => toast.remove(), 3_600);
+}
+
+function maneuverDocumentToNode(maneuver: MissionManeuverV1): ManeuverNode {
+  const deltaVMagnitude = magnitude(maneuver.deltaVInertial);
+  return {
+    id: maneuver.id,
+    label: maneuver.name,
+    source: "lambert",
+    startTime: maneuver.startTime,
+    magnitude: deltaVMagnitude,
+    ispSeconds: maneuver.ispSeconds,
+    directionInertial: deltaVMagnitude > 0 ? normalizeManeuverDirection(maneuver.deltaVInertial) : { x: 1, y: 0, z: 0 },
+    style: { anchorColor: 0xff72cf, handleColor: 0x93f9ff }
+  };
+}
+
+function maneuverNodeToDocument(node: ManeuverNode): MissionManeuverV1 {
+  return {
+    id: node.id,
+    name: node.label,
+    startTime: node.startTime,
+    deltaVInertial: scale(normalizeManeuverDirection(node.directionInertial), node.magnitude),
+    ispSeconds: node.ispSeconds
+  };
+}
+
+function deriveNextNodeId(nodes: readonly ManeuverNode[]): number {
+  return (
+    nodes.reduce((maximum, node) => {
+      const match = /^node-(\d+)$/.exec(node.id);
+      return match ? Math.max(maximum, Number.parseInt(match[1], 10)) : maximum;
+    }, 0) + 1
+  );
+}
+
+function applyMissionDocumentToUi(documentValue: MissionDocumentV1): void {
+  missionNameInput.value = documentValue.name;
+  originSelect.value = documentValue.departure.bodyId;
+  targetSelect.value = documentValue.arrival.bodyId;
+  epochInput.value = toDatetimeLocalValue(ttSecondsSinceJ2000ToUtcDate(documentValue.epoch.ttSecondsSinceJ2000));
+  departureAltitudeInput.value = String(documentValue.departure.parkingAltitudeMeters / 1000);
+  arrivalAltitudeInput.value = String(documentValue.arrival.captureAltitudeMeters / 1000);
+  wetMassInput.value = String(documentValue.spacecraft.initialMassKilograms);
+  dryMassInput.value = String(documentValue.spacecraft.dryMassKilograms);
+  ispInput.value = String(documentValue.spacecraft.ispSeconds);
+  lambertRetrograde.checked = !documentValue.planning.prograde;
+  const transferDays = documentValue.propagation.horizonSeconds / DAY_SECONDS;
+  lambertDays.value = String(transferDays);
+  transferDaysInput.value = String(transferDays);
+  maneuverNodes = documentValue.maneuvers
+    .map(maneuverDocumentToNode)
+    .sort((left, right) => left.startTime - right.startTime);
+  nextNodeId = deriveNextNodeId(maneuverNodes);
+  if (selectedNodeId !== null && !maneuverNodes.some((node) => node.id === selectedNodeId)) {
+    selectedNodeId = null;
+  }
+  refreshLambertReadouts();
+  syncPlannedCommandsFromNodes();
+  renderManeuverNodeList();
+  renderManeuverInspector();
+  renderMissionEvents();
+  updateTimelineMarkers();
+  updateHistoryButtons();
+}
+
+function updateDocumentStateLabel(): void {
+  documentState.classList.toggle("is-dirty", missionSession.isDirty);
+  documentState.classList.remove("is-error");
+  saveState.textContent = missionSession.isDirty ? "有未保存修改" : "已保存本地草稿";
+}
+
+function persistMissionDraft(): void {
+  try {
+    window.localStorage.setItem(LOCAL_DRAFT_KEY, encodeMissionDocument(missionSession.document));
+    missionSession.markClean();
+    updateDocumentStateLabel();
+  } catch (error) {
+    documentState.classList.add("is-error");
+    saveState.textContent = "本地草稿保存失败";
+    console.warn("Failed to persist Sparks mission draft", error);
+  }
+}
+
+function updateHistoryButtons(): void {
+  undoButton.disabled = !missionSession.canUndo;
+  redoButton.disabled = !missionSession.canRedo;
+  updateDocumentStateLabel();
+}
+
+function updateMissionDocumentFromUi(includeManeuvers = true): boolean {
+  const epochTtSecondsSinceJ2000 = readMissionEpochFromUi();
+  const departureAltitudeKilometers = readFiniteInput(departureAltitudeInput, "地球泊车轨道高度");
+  const arrivalAltitudeKilometers = readFiniteInput(arrivalAltitudeInput, "火星目标轨道高度");
+  const initialMassKilograms = readFiniteInput(wetMassInput, "湿质量");
+  const dryMassKilograms = readFiniteInput(dryMassInput, "干质量");
+  const ispSeconds = readFiniteInput(ispInput, "比冲");
+  const transferDays = readFiniteInput(transferDaysInput, "飞行时间");
+
+  const changed = missionSession.update((draft) => {
+    draft.name = missionNameInput.value.trim() || "Untitled Earth to Mars Mission";
+    draft.epoch.ttSecondsSinceJ2000 = epochTtSecondsSinceJ2000;
+    draft.departure.bodyId = originSelect.value as BodyId;
+    draft.departure.parkingAltitudeMeters = departureAltitudeKilometers * 1000;
+    draft.arrival.bodyId = targetSelect.value as BodyId;
+    draft.arrival.captureAltitudeMeters = arrivalAltitudeKilometers * 1000;
+    draft.spacecraft.initialMassKilograms = initialMassKilograms;
+    draft.spacecraft.dryMassKilograms = dryMassKilograms;
+    draft.spacecraft.ispSeconds = ispSeconds;
+    draft.planning.prograde = !lambertRetrograde.checked;
+    draft.propagation.horizonSeconds = transferDays * DAY_SECONDS;
+    if (includeManeuvers) {
+      draft.maneuvers = maneuverNodes.map(maneuverNodeToDocument);
+    }
+  });
+
+  if (changed) {
+    persistMissionDraft();
+    updateHistoryButtons();
+  }
+  return changed;
+}
+
+function recreatePersistedEarthMarsPlan(document: MissionDocumentV1): EarthMarsMissionPlan | null {
+  const injection = document.maneuvers.find((maneuver) => maneuver.id === "earth-injection");
+  if (injection === undefined) {
+    return null;
+  }
+  if (!isManeuverAtMissionEpoch(injection.startTime, document.epoch.ttSecondsSinceJ2000)) {
+    throw new Error("earth-injection must remain at the mission Epoch");
+  }
+  return planEarthMarsMission({
+    departureEpochTtSeconds: document.epoch.ttSecondsSinceJ2000,
+    timeOfFlightSeconds: document.propagation.horizonSeconds,
+    earthParkingAltitudeMeters: document.departure.parkingAltitudeMeters,
+    marsParkingAltitudeMeters: document.arrival.captureAltitudeMeters,
+    sampleCount: 161,
+    prograde: document.planning.prograde
+  });
+}
+
+function buildMissionStartState(
+  document: MissionDocumentV1,
+  plan: EarthMarsMissionPlan | null,
+  nodes: readonly ManeuverNode[]
+): SimulationState {
+  const baseline =
+    plan === null
+      ? buildInitialState(
+          ttSecondsSinceJ2000ToUtcDate(document.epoch.ttSecondsSinceJ2000),
+          document.departure.parkingAltitudeMeters,
+          document.spacecraft.initialMassKilograms
+        )
+      : {
+          ttSecondsSinceJ2000: document.epoch.ttSecondsSinceJ2000,
+          spacecraft: {
+            position: { ...plan.departureParkingStateAbsolute.position },
+            velocity: { ...plan.departureParkingStateAbsolute.velocity },
+            mass: document.spacecraft.initialMassKilograms
+          }
+        };
+  const epochNodes = nodes.filter((node) =>
+    isManeuverAtMissionEpoch(node.startTime, document.epoch.ttSecondsSinceJ2000)
+  );
+  const velocity = epochNodes.reduce((currentVelocity, node) => {
+    const deltaV = scale(normalizeManeuverDirection(node.directionInertial), node.magnitude);
+    return {
+      x: currentVelocity.x + deltaV.x,
+      y: currentVelocity.y + deltaV.y,
+      z: currentVelocity.z + deltaV.z
+    };
+  }, baseline.spacecraft.velocity);
+  return {
+    ttSecondsSinceJ2000: document.epoch.ttSecondsSinceJ2000,
+    spacecraft: {
+      position: { ...baseline.spacecraft.position },
+      velocity,
+      mass: calculateFinalMass(document.spacecraft.initialMassKilograms, epochNodes)
+    }
+  };
+}
+
+function restoreSessionDocument(): void {
+  const documentValue = missionSession.document;
+  simulator = new SolarSystemSimulator({
+    gravitationalBodies: documentValue.propagation.gravitationalBodies,
+    includeJ2: documentValue.propagation.includeJ2
+  });
+  applyMissionDocumentToUi(documentValue);
+  const restoredPlan = recreatePersistedEarthMarsPlan(documentValue);
+
+  if (restoredPlan !== null) {
+    latestMissionPlan = restoredPlan;
+    plannedTrajectory = latestMissionPlan.trajectorySamples;
+    latestMissionMetrics = {
+      totalDeltaVMetersPerSecond:
+        maneuverNodes.reduce((sum, node) => sum + node.magnitude, 0) +
+        latestMissionPlan.deltaV.marsCaptureMetersPerSecond,
+      finalMassKilograms: calculateMassAfterDeltaV(
+        calculateFinalMass(documentValue.spacecraft.initialMassKilograms, maneuverNodes),
+        latestMissionPlan.deltaV.marsCaptureMetersPerSecond,
+        documentValue.spacecraft.ispSeconds
+      ),
+      c3SquareKilometersPerSquareSecond: latestMissionPlan.departure.c3SquareKilometersPerSquareSecond,
+      arrivalVInfinityMetersPerSecond: latestMissionPlan.arrival.hyperbolicExcessSpeedMetersPerSecond,
+      arrivalCaptureBudgetMetersPerSecond: latestMissionPlan.deltaV.marsCaptureMetersPerSecond,
+      arrivalCaptureIspSeconds: documentValue.spacecraft.ispSeconds
+    };
+  } else {
+    latestMissionPlan = null;
+    latestMissionMetrics = null;
+    plannedTrajectory = [];
+  }
+  simState = buildMissionStartState(documentValue, latestMissionPlan, maneuverNodes);
+  updatePlannedTrajectoryLine();
+  missionInitialState = cloneSimulationState(simState);
+  updateMetricsDashboard();
+  renderMissionEvents();
+  updateTimelineMarkers();
+  updateTimelineReadout();
+  scheduleManeuverVisualRefresh();
+  requestPrediction();
+  persistMissionDraft();
 }
 
 function toSceneScale(meters: number): number {
@@ -252,8 +696,18 @@ function createOrbitLine(color: number, opacity: number): THREE.Line {
 
 const earthOrbitLine = createOrbitLine(0x7cb4ff, 0.35);
 const marsOrbitLine = createOrbitLine(0xff9a6b, 0.35);
+const plannedTrajectoryLine = new THREE.Line(
+  new THREE.BufferGeometry(),
+  new THREE.LineDashedMaterial({
+    color: 0x5ce0e6,
+    transparent: true,
+    opacity: 0.78,
+    dashSize: 1.8,
+    gapSize: 1.1
+  })
+);
 const predictionLine = createOrbitLine(0xf6b73c, 0.95);
-scene.add(earthOrbitLine, marsOrbitLine, predictionLine);
+scene.add(earthOrbitLine, marsOrbitLine, plannedTrajectoryLine, predictionLine);
 
 const maneuverNodeGroup = new THREE.Group();
 scene.add(maneuverNodeGroup);
@@ -339,6 +793,25 @@ function updatePredictionLine() {
   predictionLine.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 }
 
+function updatePlannedTrajectoryLine(): void {
+  if (plannedTrajectory.length < 2) {
+    plannedTrajectoryLine.visible = false;
+    return;
+  }
+
+  const positions = new Float32Array(plannedTrajectory.length * 3);
+  for (const [index, sample] of plannedTrajectory.entries()) {
+    positions[index * 3 + 0] = toSceneScale(sample.position.x);
+    positions[index * 3 + 1] = toSceneScale(sample.position.y);
+    positions[index * 3 + 2] = toSceneScale(sample.position.z);
+  }
+  plannedTrajectoryLine.geometry.dispose();
+  plannedTrajectoryLine.geometry = new THREE.BufferGeometry();
+  plannedTrajectoryLine.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  plannedTrajectoryLine.computeLineDistances();
+  plannedTrajectoryLine.visible = true;
+}
+
 function toSceneVector(position: Vector3): THREE.Vector3 {
   return new THREE.Vector3(toSceneScale(position.x), toSceneScale(position.y), toSceneScale(position.z));
 }
@@ -378,21 +851,236 @@ function refreshBodyOrbits() {
 }
 
 function syncPlannedCommandsFromNodes() {
-  plannedCommands = commandsFromManeuverNodes(maneuverNodes);
+  // Command/document changes invalidate a pending seek independently of the
+  // prediction Worker, which may already be in a failed state.
+  latestTimelineSeekRequestId += 1;
+  const missionEpoch = missionSession.document.epoch.ttSecondsSinceJ2000;
+  plannedCommands = commandsFromManeuverNodes(
+    maneuverNodes.filter((node) => !isManeuverAtMissionEpoch(node.startTime, missionEpoch))
+  );
 }
 
-function appendManeuverNodesFromCommands(commands: PropulsionCommand[], source: ManeuverSource, prefix: string) {
-  const batch = createManeuverNodesFromCommands(commands, {
-    source,
-    prefix,
-    firstNodeId: nextNodeId
-  });
-  nextNodeId = batch.nextNodeId;
+function calculateMassAfterDeltaV(
+  initialMassKilograms: number,
+  deltaVMetersPerSecond: number,
+  ispSeconds: number
+): number {
+  return (
+    initialMassKilograms * Math.exp(-deltaVMetersPerSecond / (ispSeconds * STANDARD_GRAVITY_METERS_PER_SECOND_SQUARED))
+  );
+}
 
-  maneuverNodes = [...maneuverNodes, ...batch.nodes].sort((left, right) => left.startTime - right.startTime);
-  syncPlannedCommandsFromNodes();
-  scheduleManeuverVisualRefresh();
-  requestPrediction();
+function calculateFinalMass(initialMassKilograms: number, nodes: readonly ManeuverNode[]): number {
+  return nodes.reduce(
+    (massKilograms, node) => calculateMassAfterDeltaV(massKilograms, node.magnitude, node.ispSeconds),
+    initialMassKilograms
+  );
+}
+
+function updateMetricsDashboard(): void {
+  if (latestMissionMetrics === null) {
+    metricTotalDeltaV.textContent = "—";
+    metricFinalMass.textContent = "—";
+    metricC3.textContent = "—";
+    metricArrivalVInfinity.textContent = "—";
+    metricMissDistance.textContent = "—";
+    metricStatus.textContent = "DRAFT";
+    metricStatus.className = "health-badge";
+    return;
+  }
+
+  const totalDeltaV =
+    maneuverNodes.reduce((sum, node) => sum + node.magnitude, 0) +
+    latestMissionMetrics.arrivalCaptureBudgetMetersPerSecond;
+  const initialMass = missionSession.document.spacecraft.initialMassKilograms;
+  const finalMass = calculateMassAfterDeltaV(
+    calculateFinalMass(initialMass, maneuverNodes),
+    latestMissionMetrics.arrivalCaptureBudgetMetersPerSecond,
+    latestMissionMetrics.arrivalCaptureIspSeconds
+  );
+  latestMissionMetrics.totalDeltaVMetersPerSecond = totalDeltaV;
+  latestMissionMetrics.finalMassKilograms = finalMass;
+
+  metricTotalDeltaV.textContent = formatCompactNumber(totalDeltaV / 1000, 3);
+  metricFinalMass.textContent = formatCompactNumber(finalMass, 0);
+  metricC3.textContent = formatCompactNumber(latestMissionMetrics.c3SquareKilometersPerSquareSecond, 2);
+  metricArrivalVInfinity.textContent = formatCompactNumber(
+    latestMissionMetrics.arrivalVInfinityMetersPerSecond / 1000,
+    3
+  );
+  metricMissDistance.textContent =
+    latestMissionMetrics.missDistanceKilometers === undefined
+      ? "计算中…"
+      : formatCompactNumber(latestMissionMetrics.missDistanceKilometers, 0);
+
+  const dryMass = missionSession.document.spacecraft.dryMassKilograms;
+  const hasEnoughPropellant = finalMass >= dryMass;
+  const reachesMarsSphereOfInfluence =
+    latestMissionMetrics.missDistanceKilometers !== undefined &&
+    latestMissionMetrics.missDistanceKilometers <= MARS_DESIGN_SOI_KILOMETERS;
+  metricStatus.textContent = !hasEnoughPropellant
+    ? "MASS FAIL"
+    : latestMissionMetrics.missDistanceKilometers === undefined
+      ? "VALIDATING"
+      : reachesMarsSphereOfInfluence
+        ? "SOI REACHED"
+        : "NEEDS TCM";
+  metricStatus.className = `health-badge ${hasEnoughPropellant && reachesMarsSphereOfInfluence ? "is-valid" : "is-warning"}`;
+}
+
+function createEventItem(event: MissionEvent, missionStartTime: number): HTMLLIElement {
+  const item = document.createElement("li");
+  item.className = "event-item";
+  const marker = document.createElement("span");
+  marker.className = "event-marker";
+  const copy = document.createElement("div");
+  copy.className = "event-copy";
+  const title = document.createElement("strong");
+  title.textContent = event.title;
+  const detail = document.createElement("span");
+  detail.textContent = event.detail;
+  copy.append(title, detail);
+  const time = document.createElement("time");
+  time.className = "event-time";
+  time.dateTime = ttSecondsSinceJ2000ToUtcDate(event.ttSecondsSinceJ2000).toISOString();
+  time.textContent = formatMissionElapsed(event.ttSecondsSinceJ2000 - missionStartTime);
+  item.append(marker, copy, time);
+  return item;
+}
+
+function buildMissionEvents(): MissionEvent[] {
+  const mission = missionSession.document;
+  const missionStartTime = mission.epoch.ttSecondsSinceJ2000;
+  const missionEndTime = missionStartTime + mission.propagation.horizonSeconds;
+  const events: MissionEvent[] = [
+    {
+      id: "departure",
+      title: latestMissionPlan === null ? "地球泊车轨道" : "地球逃逸注入",
+      detail:
+        latestMissionPlan === null
+          ? `${formatCompactNumber(mission.departure.parkingAltitudeMeters / 1000, 0)} km LEO`
+          : `C3 ${formatCompactNumber(latestMissionPlan.departure.c3SquareKilometersPerSquareSecond, 2)} km²/s²`,
+      ttSecondsSinceJ2000: missionStartTime
+    }
+  ];
+
+  const interiorNodes = maneuverNodes.filter(
+    (node) => node.startTime > missionStartTime + 1 && node.startTime < missionEndTime - 1
+  );
+  for (const node of interiorNodes) {
+    events.push({
+      id: node.id,
+      title: node.label,
+      detail: `Δv ${formatCompactNumber(node.magnitude, 1)} m/s`,
+      ttSecondsSinceJ2000: node.startTime
+    });
+  }
+
+  events.push({
+    id: "arrival",
+    title: latestMissionPlan === null ? "火星到达" : "火星捕获预算（不执行）",
+    detail:
+      latestMissionPlan === null
+        ? `${formatCompactNumber(mission.arrival.captureAltitudeMeters / 1000, 0)} km 目标轨道`
+        : `预算 Δv ${formatCompactNumber(latestMissionPlan.deltaV.marsCaptureMetersPerSecond / 1000, 3)} km/s · v∞ ${formatCompactNumber(latestMissionPlan.arrival.hyperbolicExcessSpeedMetersPerSecond / 1000, 3)} km/s`,
+    ttSecondsSinceJ2000: missionEndTime
+  });
+  return events.sort((left, right) => left.ttSecondsSinceJ2000 - right.ttSecondsSinceJ2000);
+}
+
+function renderMissionEvents(): void {
+  const events = buildMissionEvents();
+  eventTimeline.replaceChildren(
+    ...events.map((event) => createEventItem(event, missionSession.document.epoch.ttSecondsSinceJ2000))
+  );
+  eventCount.textContent = String(events.length);
+}
+
+function renderManeuverNodeList(): void {
+  if (maneuverNodes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "暂无机动节点";
+    maneuverNodeList.replaceChildren(empty);
+    return;
+  }
+
+  const buttons = [...maneuverNodes]
+    .sort((left, right) => left.startTime - right.startTime)
+    .map((node) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `maneuver-row${selectedNodeId === node.id ? " is-selected" : ""}`;
+      button.dataset.nodeId = node.id;
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", String(selectedNodeId === node.id));
+      const color = document.createElement("span");
+      color.className = "maneuver-color";
+      const copy = document.createElement("span");
+      copy.className = "maneuver-copy";
+      const name = document.createElement("strong");
+      name.textContent = node.label;
+      const time = document.createElement("span");
+      time.textContent = ttSecondsSinceJ2000ToUtcDate(node.startTime).toISOString().slice(0, 16).replace("T", " ");
+      copy.append(name, time);
+      const deltaV = document.createElement("span");
+      deltaV.className = "maneuver-dv";
+      deltaV.textContent = `${formatCompactNumber(node.magnitude, 1)} m/s`;
+      button.append(color, copy, deltaV);
+      button.addEventListener("click", () => {
+        selectedNodeId = node.id;
+        renderManeuverNodeList();
+        renderManeuverInspector();
+      });
+      return button;
+    });
+  maneuverNodeList.replaceChildren(...buttons);
+}
+
+function renderManeuverInspector(): void {
+  const node = selectedNodeId === null ? undefined : findNodeById(selectedNodeId);
+  maneuverInspector.hidden = node === undefined;
+  if (node === undefined) {
+    return;
+  }
+  selectedNodeName.textContent = node.label;
+  nodeTimeInput.value = toDatetimeLocalValue(ttSecondsSinceJ2000ToUtcDate(node.startTime));
+  nodeTimeInput.readOnly = node.id === "earth-injection";
+  nodeTimeInput.title = node.id === "earth-injection" ? "地球逃逸注入固定在任务 Epoch" : "";
+  nodeDeltaVInput.value = node.magnitude.toFixed(3);
+  nodeIspInput.value = node.ispSeconds.toFixed(1);
+  nodeDirectionX.value = node.directionInertial.x.toFixed(6);
+  nodeDirectionY.value = node.directionInertial.y.toFixed(6);
+  nodeDirectionZ.value = node.directionInertial.z.toFixed(6);
+}
+
+function updateTimelineMarkers(): void {
+  const mission = missionSession.document;
+  const missionStart = mission.epoch.ttSecondsSinceJ2000;
+  const duration = mission.propagation.horizonSeconds;
+  const markers = maneuverNodes.map((node) => {
+    const marker = document.createElement("span");
+    marker.className = "timeline-marker";
+    const fraction = clamp((node.startTime - missionStart) / duration, 0, 1);
+    marker.style.left = `calc(${fraction * 100}% - 1px)`;
+    return marker;
+  });
+  timelineMarkers.replaceChildren(...markers);
+}
+
+function updateTimelineReadout(): void {
+  const mission = missionSession.document;
+  const missionStart = mission.epoch.ttSecondsSinceJ2000;
+  const missionEnd = missionStart + mission.propagation.horizonSeconds;
+  const fraction = clamp((simState.ttSecondsSinceJ2000 - missionStart) / mission.propagation.horizonSeconds, 0, 1);
+  missionTimeline.value = String(Math.round(fraction * Number(missionTimeline.max)));
+  timelineStartLabel.textContent = ttSecondsSinceJ2000ToUtcDate(missionStart).toISOString().slice(0, 10);
+  timelineEndLabel.textContent = ttSecondsSinceJ2000ToUtcDate(missionEnd).toISOString().slice(0, 10);
+  timelineCurrentLabel.textContent = formatMissionElapsed(simState.ttSecondsSinceJ2000 - missionStart);
+  simulationClock.textContent = ttSecondsSinceJ2000ToUtcDate(simState.ttSecondsSinceJ2000)
+    .toISOString()
+    .replace("T", " ")
+    .slice(0, 19);
 }
 
 function clearManeuverNodeVisuals() {
@@ -420,7 +1108,7 @@ function refreshManeuverNodeVisuals() {
     return;
   }
 
-  if (predictionSourceRequestId !== predictionRequestSequence) {
+  if (predictionSourceRequestId !== latestPredictionRequestId) {
     return;
   }
 
@@ -512,83 +1200,68 @@ function scheduleManeuverVisualRefresh() {
   });
 }
 
+function crossedManeuverVisibilityBoundary(previousTime: number, currentTime: number): boolean {
+  const previousCutoff = previousTime + 1;
+  const currentCutoff = currentTime + 1;
+  return maneuverNodes.some((node) => node.startTime > previousCutoff && node.startTime <= currentCutoff);
+}
+
 function updateLambertPropagationValidation() {
-  const latestArrivalNode = maneuverNodes
-    .filter((node) => node.source === "lambert")
-    .sort((left, right) => right.startTime - left.startTime)[0];
-  if (!latestArrivalNode) {
+  if (latestMissionPlan === null || latestMissionMetrics === null) {
     return;
   }
 
-  const predictedArrival = sampleTrajectoryAtTime(prediction, latestArrivalNode.startTime);
+  const predictedArrival = sampleTrajectoryAtTime(prediction, latestMissionPlan.arrivalEpochTtSeconds);
   if (!predictedArrival) {
     return;
   }
 
-  const marsArrival = getBodyStateAtTt("mars", latestArrivalNode.startTime);
+  const marsArrival = getBodyStateAtTt("mars", latestMissionPlan.arrivalEpochTtSeconds);
   const missDistanceKilometers = distance(predictedArrival.position, marsArrival.position) / 1000;
-  planStatus.textContent = `Lambert 传播校验: 到达节点距火星 ${missDistanceKilometers.toFixed(0)} km`;
+  latestMissionMetrics.missDistanceKilometers = missDistanceKilometers;
+  updateMetricsDashboard();
 }
 
-function buildPredictionRequestPayload(): WorkerPredictRequest {
-  const lambertWindowSeconds = Number.parseFloat(lambertDays.value) * 86400;
-  const horizonSeconds = Math.max(60 * 86400, lambertWindowSeconds + 20 * 86400);
+function buildPredictionRequestInput(): PredictionRequestInput {
+  const propagation = missionSession.document.propagation;
 
   return {
-    type: "predict",
-    requestId: ++predictionRequestSequence,
-    initialState: cloneSimulationState(simState),
+    initialState: cloneSimulationState(missionInitialState),
     commands: plannedCommands.map((command) => cloneCommand(command)),
-    horizonSeconds,
-    sampleIntervalSeconds: 3600
+    gravitationalBodies: [...propagation.gravitationalBodies],
+    includeJ2: propagation.includeJ2,
+    horizonSeconds: propagation.horizonSeconds,
+    sampleIntervalSeconds: propagation.sampleIntervalSeconds
   };
 }
 
-function dispatchPrediction(payload: WorkerPredictRequest) {
-  predictionInFlight = true;
-  predictionWorker.postMessage(payload);
-}
-
 function requestPrediction() {
-  const payload = buildPredictionRequestPayload();
-  if (predictionInFlight) {
-    queuedPredictionPayload = payload;
-    return;
+  try {
+    predictionCoordinator.request(buildPredictionRequestInput());
+  } catch (error) {
+    setPlanStatus(`轨迹预测不可用: ${error instanceof Error ? error.message : String(error)}`, true);
   }
-
-  dispatchPrediction(payload);
-  predictionRefreshAt = simState.ttSecondsSinceJ2000 + 4 * 3600;
 }
 
-predictionWorker.addEventListener("message", (event: MessageEvent<WorkerPredictResponse>) => {
-  const message = event.data;
-  predictionInFlight = false;
-
-  if (message.type === "result") {
-    if (message.requestId === predictionRequestSequence) {
-      prediction = message.trajectory;
-      predictionSourceRequestId = message.requestId;
-      updatePredictionLine();
-      scheduleManeuverVisualRefresh();
-      updateLambertPropagationValidation();
-    }
-  } else if (message.requestId === predictionRequestSequence) {
-    planStatus.textContent = `轨迹预测失败: ${message.error}`;
+function requestTimelineSeek(targetTtSecondsSinceJ2000: number): void {
+  const propagation = missionSession.document.propagation;
+  const request: WorkerSeekRequest = {
+    type: "seek",
+    requestId: ++latestTimelineSeekRequestId,
+    initialState: cloneSimulationState(missionInitialState),
+    commands: plannedCommands.map((command) => cloneCommand(command)),
+    gravitationalBodies: [...propagation.gravitationalBodies],
+    includeJ2: propagation.includeJ2,
+    targetTtSecondsSinceJ2000
+  };
+  timelineSeekPredictionContextId = latestPredictionRequestId;
+  try {
+    timelineSeekWorker.postMessage(request);
+    setPlanStatus("正在后台传播到所选时间点…");
+  } catch (error) {
+    setPlanStatus(`时间线跳转失败: ${error instanceof Error ? error.message : String(error)}`, true);
   }
-
-  if (queuedPredictionPayload) {
-    const queued = queuedPredictionPayload;
-    queuedPredictionPayload = null;
-    dispatchPrediction(queued);
-    predictionRefreshAt = simState.ttSecondsSinceJ2000 + 4 * 3600;
-  }
-});
-
-predictionWorker.addEventListener("error", () => {
-  predictionInFlight = false;
-  queuedPredictionPayload = null;
-  planStatus.textContent = "轨迹预测 Worker 已停止，请刷新页面重试";
-});
+}
 
 function refreshManualReadouts() {
   manualAccelValue.textContent = Number.parseFloat(manualAccel.value).toFixed(2);
@@ -598,7 +1271,7 @@ function refreshManualReadouts() {
 function refreshLambertReadouts() {
   const transferDays = Math.round(Number.parseFloat(lambertDays.value));
   lambertDaysValue.textContent = `${transferDays} d`;
-  lambertDirectionValue.textContent = lambertRetrograde.checked ? "retrograde" : "prograde";
+  lambertDirectionValue.textContent = lambertRetrograde.checked ? "RETROGRADE" : "PROGRADE";
 }
 
 function buildManualBurnCommand(stepSeconds: number): PropulsionCommand[] {
@@ -625,17 +1298,6 @@ function buildManualBurnCommand(stepSeconds: number): PropulsionCommand[] {
       }
     }
   ];
-}
-
-function pruneExpiredManeuverNodes() {
-  const before = maneuverNodes.length;
-  maneuverNodes = maneuverNodes.filter((node) => node.startTime > simState.ttSecondsSinceJ2000 - 1);
-
-  if (before !== maneuverNodes.length) {
-    syncPlannedCommandsFromNodes();
-    scheduleManeuverVisualRefresh();
-    requestPrediction();
-  }
 }
 
 function planEarthMarsTransferHohmann() {
@@ -673,49 +1335,80 @@ function planEarthMarsTransferHohmann() {
   const windowUtc = ttSecondsSinceJ2000ToUtcDate(bestPlan.burns[0].ttSecondsSinceJ2000).toISOString();
   const phaseErrorDegrees = (bestPlan.phaseAngleErrorRadians * 180) / Math.PI;
   const alignment = bestPlan.isPhaseAligned ? "窗口已对齐" : "最接近窗口仍超出容差";
-  planStatus.textContent = `Hohmann 理论估算（未加入机动）: ${alignment}, ${windowUtc}, 相位误差 ${phaseErrorDegrees.toFixed(2)}°, dV ${(bestPlan.totalDeltaV / 1000).toFixed(2)} km/s；请使用 Lambert 生成可传播节点`;
+  setPlanStatus(
+    `Hohmann 理论估算（未加入机动）: ${alignment}, ${windowUtc}, 相位误差 ${phaseErrorDegrees.toFixed(2)}°, dV ${(bestPlan.totalDeltaV / 1000).toFixed(2)} km/s；请使用任务求解器生成可传播节点`
+  );
 }
 
 function planEarthMarsTransferLambert() {
-  const transferDays = Number.parseFloat(lambertDays.value);
-  const transferSeconds = transferDays * 86400;
-  const departureTime = simState.ttSecondsSinceJ2000 + 120;
-  const arrivalTime = departureTime + transferSeconds;
+  const departureEpochTtSeconds = readMissionEpochFromUi();
+  const transferDays = readFiniteInput(transferDaysInput, "飞行时间");
+  const transferSeconds = transferDays * DAY_SECONDS;
+  const earthParkingAltitudeMeters = readFiniteInput(departureAltitudeInput, "地球泊车轨道高度") * 1000;
+  const marsParkingAltitudeMeters = readFiniteInput(arrivalAltitudeInput, "火星目标轨道高度") * 1000;
+  const initialMassKilograms = readFiniteInput(wetMassInput, "湿质量");
+  const ispSeconds = readFiniteInput(ispInput, "比冲");
 
-  const spacecraftDeparture = simulator.simulateToTime(simState, departureTime, plannedCommands).spacecraft;
-  const sunDeparture = getBodyStateAtTt("sun", departureTime);
-  const sunArrival = getBodyStateAtTt("sun", arrivalTime);
-  const marsArrival = getBodyStateAtTt("mars", arrivalTime);
-
-  const plan = planLambertTransferFromAbsoluteStates(
-    {
-      centralBodyId: "sun",
-      startTime: departureTime,
-      transferTimeSeconds: transferSeconds,
-      centralBodyDepartureState: sunDeparture,
-      centralBodyArrivalState: sunArrival,
-      departureAbsoluteState: {
-        position: spacecraftDeparture.position,
-        velocity: spacecraftDeparture.velocity
-      },
-      targetArrivalAbsoluteState: {
-        position: marsArrival.position,
-        velocity: marsArrival.velocity
-      },
-      solver: {
-        prograde: !lambertRetrograde.checked,
-        toleranceSeconds: 1e-4
-      }
-    },
-    CELESTIAL_BODIES.sun.mu
-  );
-
-  const commands = convertBurnPlanToImpulsiveCommands(plan, {
-    ispSeconds: 350
+  setPlanStatus("正在求解 Lambert 转移与行星停车轨道补丁…");
+  const plan = planEarthMarsMission({
+    departureEpochTtSeconds,
+    timeOfFlightSeconds: transferSeconds,
+    earthParkingAltitudeMeters,
+    marsParkingAltitudeMeters,
+    sampleCount: 161,
+    prograde: !lambertRetrograde.checked
   });
 
-  appendManeuverNodesFromCommands(commands, "lambert", "L");
-  planStatus.textContent = `Lambert 已加入: dV ${(plan.totalDeltaV / 1000).toFixed(2)} km/s, 脉冲节点可拖动修正时刻与方向`;
+  const injectionDeltaV = subtract(
+    plan.departurePostInjectionStateAbsolute.velocity,
+    plan.departureParkingStateAbsolute.velocity
+  );
+  maneuverNodes = [
+    {
+      id: "earth-injection",
+      label: "TMI · 地球逃逸注入",
+      source: "lambert",
+      startTime: plan.departureEpochTtSeconds,
+      magnitude: plan.deltaV.earthInjectionMetersPerSecond,
+      ispSeconds,
+      directionInertial: normalizeManeuverDirection(injectionDeltaV),
+      style: { anchorColor: 0xffbd52, handleColor: 0x5ce0e6 }
+    }
+  ];
+  nextNodeId = 1;
+
+  updateMissionDocumentFromUi(true);
+  latestMissionPlan = plan;
+  plannedTrajectory = plan.trajectorySamples;
+  updatePlannedTrajectoryLine();
+
+  simState = buildMissionStartState(missionSession.document, plan, maneuverNodes);
+  missionInitialState = cloneSimulationState(simState);
+  latestMissionMetrics = {
+    totalDeltaVMetersPerSecond: plan.deltaV.totalMetersPerSecond,
+    finalMassKilograms: calculateMassAfterDeltaV(
+      calculateFinalMass(initialMassKilograms, maneuverNodes),
+      plan.deltaV.marsCaptureMetersPerSecond,
+      ispSeconds
+    ),
+    c3SquareKilometersPerSquareSecond: plan.departure.c3SquareKilometersPerSquareSecond,
+    arrivalVInfinityMetersPerSecond: plan.arrival.hyperbolicExcessSpeedMetersPerSecond,
+    arrivalCaptureBudgetMetersPerSecond: plan.deltaV.marsCaptureMetersPerSecond,
+    arrivalCaptureIspSeconds: ispSeconds
+  };
+  selectedNodeId = "earth-injection";
+  syncPlannedCommandsFromNodes();
+  renderManeuverNodeList();
+  renderManeuverInspector();
+  renderMissionEvents();
+  updateTimelineMarkers();
+  updateTimelineReadout();
+  updateMetricsDashboard();
+  scheduleManeuverVisualRefresh();
+  requestPrediction();
+  setPlanStatus(
+    `方案已生成：注入 ${(plan.deltaV.earthInjectionMetersPerSecond / 1000).toFixed(2)} km/s；捕获预算 ${(plan.deltaV.marsCaptureMetersPerSecond / 1000).toFixed(2)} km/s 不作为传播指令执行。青色为计划轨迹，黄色为 N-body 传播。`
+  );
 }
 
 function updateTelemetry() {
@@ -789,6 +1482,13 @@ canvas.addEventListener("pointerdown", (event) => {
   if (!node) {
     return;
   }
+  if (node.id === "earth-injection" && dragRole === "time") {
+    selectedNodeId = nodeId;
+    renderManeuverNodeList();
+    renderManeuverInspector();
+    setPlanStatus("地球逃逸注入固定在任务 Epoch；修改 Epoch 会使当前方案失效", true);
+    return;
+  }
 
   dragState = {
     pointerId: event.pointerId,
@@ -800,6 +1500,9 @@ canvas.addEventListener("pointerdown", (event) => {
     initialDirection: cloneVector(node.directionInertial),
     initialMagnitude: node.magnitude
   };
+  selectedNodeId = nodeId;
+  renderManeuverNodeList();
+  renderManeuverInspector();
 
   controls.enabled = false;
   canvas.style.cursor = "grabbing";
@@ -838,9 +1541,13 @@ canvas.addEventListener("pointermove", (event) => {
   const deltaY = event.clientY - dragState.startClientY;
 
   if (dragState.mode === "time") {
+    const mission = missionSession.document;
     node.startTime = Math.max(
-      simState.ttSecondsSinceJ2000 + 30,
-      dragState.initialStartTime + deltaX * TIME_DRAG_SECONDS_PER_PIXEL
+      mission.epoch.ttSecondsSinceJ2000,
+      Math.min(
+        mission.epoch.ttSecondsSinceJ2000 + mission.propagation.horizonSeconds,
+        dragState.initialStartTime + deltaX * TIME_DRAG_SECONDS_PER_PIXEL
+      )
     );
 
     const utcIso = ttSecondsSinceJ2000ToUtcDate(node.startTime).toISOString();
@@ -884,8 +1591,7 @@ function stopDrag(pointerId: number) {
     // ignore capture release errors
   }
 
-  requestPrediction();
-  scheduleManeuverVisualRefresh();
+  applyNodeMutation("节点拖拽修改已保存");
 }
 
 canvas.addEventListener("pointerup", (event) => {
@@ -902,21 +1608,27 @@ canvas.addEventListener("pointerleave", (event) => {
 
 let previousFrameTimestamp = performance.now();
 function animationFrame(timestamp: number) {
-  const deltaRealSeconds = Math.min(0.3, (timestamp - previousFrameTimestamp) / 1000);
+  const deltaRealSeconds = clamp((timestamp - previousFrameTimestamp) / 1000, 0, 0.3);
   previousFrameTimestamp = timestamp;
 
   if (running) {
     const simStepSeconds = deltaRealSeconds * warpFactor;
     const manualCommands = buildManualBurnCommand(simStepSeconds);
     const activeCommands = [...plannedCommands, ...manualCommands];
+    const previousSimulationTime = simState.ttSecondsSinceJ2000;
     const nextTime = simState.ttSecondsSinceJ2000 + simStepSeconds;
 
     simState = simulator.simulateToTime(simState, nextTime, activeCommands);
-    pruneExpiredManeuverNodes();
-  }
-
-  if (simState.ttSecondsSinceJ2000 >= predictionRefreshAt) {
-    requestPrediction();
+    if (crossedManeuverVisibilityBoundary(previousSimulationTime, simState.ttSecondsSinceJ2000)) {
+      scheduleManeuverVisualRefresh();
+    }
+    const missionEnd =
+      missionSession.document.epoch.ttSecondsSinceJ2000 + missionSession.document.propagation.horizonSeconds;
+    if (simState.ttSecondsSinceJ2000 >= missionEnd) {
+      running = false;
+      playPauseButton.textContent = "▶";
+      playPauseButton.setAttribute("aria-label", "继续仿真");
+    }
   }
 
   if (simState.ttSecondsSinceJ2000 >= bodyOrbitRefreshAt) {
@@ -925,34 +1637,88 @@ function animationFrame(timestamp: number) {
 
   refreshBodyMeshes();
   updateTelemetry();
+  updateTimelineReadout();
   controls.update();
   renderer.render(scene, camera);
   requestAnimationFrame(animationFrame);
 }
 
 playPauseButton.addEventListener("click", () => {
+  // A late seek result must not overwrite a simulation that the user has
+  // explicitly resumed.
+  latestTimelineSeekRequestId += 1;
   running = !running;
-  playPauseButton.textContent = running ? "暂停" : "继续";
+  playPauseButton.textContent = running ? "Ⅱ" : "▶";
+  playPauseButton.setAttribute("aria-label", running ? "暂停仿真" : "继续仿真");
 });
 
+function clearSolvedMissionArtifacts(): void {
+  latestMissionPlan = null;
+  latestMissionMetrics = null;
+  plannedTrajectory = [];
+  selectedNodeId = null;
+  updatePlannedTrajectoryLine();
+  updateMetricsDashboard();
+}
+
+function resetSimulationAtMissionStartForNodes(): void {
+  const mission = missionSession.document;
+  simState = buildMissionStartState(mission, latestMissionPlan, maneuverNodes);
+  missionInitialState = cloneSimulationState(simState);
+  updateTimelineReadout();
+}
+
+function commitParameterChange(invalidateTrajectory: boolean): void {
+  const previousNodes = maneuverNodes;
+  if (invalidateTrajectory) {
+    maneuverNodes = [];
+  }
+  try {
+    updateMissionDocumentFromUi(true);
+    if (invalidateTrajectory) {
+      clearSolvedMissionArtifacts();
+    }
+    syncPlannedCommandsFromNodes();
+    resetSimulationAtMissionStartForNodes();
+    renderManeuverNodeList();
+    renderManeuverInspector();
+    renderMissionEvents();
+    updateTimelineMarkers();
+    scheduleManeuverVisualRefresh();
+    requestPrediction();
+    updateMetricsDashboard();
+    setPlanStatus(invalidateTrajectory ? "任务参数已更新，请重新生成任务方案" : "任务文档已更新");
+  } catch (error) {
+    maneuverNodes = previousNodes;
+    applyMissionDocumentToUi(missionSession.document);
+    setPlanStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+function applyNodeMutation(message: string): void {
+  try {
+    updateMissionDocumentFromUi(true);
+    syncPlannedCommandsFromNodes();
+    resetSimulationAtMissionStartForNodes();
+    renderManeuverNodeList();
+    renderManeuverInspector();
+    renderMissionEvents();
+    updateTimelineMarkers();
+    updateMetricsDashboard();
+    scheduleManeuverVisualRefresh();
+    requestPrediction();
+    setPlanStatus(message);
+  } catch (error) {
+    applyMissionDocumentToUi(missionSession.document);
+    setPlanStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
 jumpEpochButton.addEventListener("click", () => {
-  const selectedValue = epochInput.value;
-  if (!selectedValue) {
-    return;
-  }
-
-  const nextDate = new Date(selectedValue);
-  if (Number.isNaN(nextDate.getTime())) {
-    return;
-  }
-
-  simState = buildInitialState(nextDate);
-  maneuverNodes = [];
-  syncPlannedCommandsFromNodes();
-  planStatus.textContent = "已跳转时刻并重置飞行器状态";
+  commitParameterChange(true);
+  restoreSessionDocument();
   bodyOrbitRefreshAt = Number.NEGATIVE_INFINITY;
-  scheduleManeuverVisualRefresh();
-  requestPrediction();
+  setPlanStatus("已跳转 Epoch，并将飞行器重置到地球泊车轨道");
 });
 
 warpSelect.addEventListener("change", () => {
@@ -963,7 +1729,7 @@ planEarthMarsButton.addEventListener("click", () => {
   try {
     planEarthMarsTransferHohmann();
   } catch (error) {
-    planStatus.textContent = `Hohmann 条件评估失败: ${error instanceof Error ? error.message : String(error)}`;
+    setPlanStatus(`Hohmann 条件评估失败: ${error instanceof Error ? error.message : String(error)}`, true);
   }
 });
 
@@ -971,40 +1737,265 @@ planLambertButton.addEventListener("click", () => {
   try {
     planEarthMarsTransferLambert();
   } catch (error) {
-    planStatus.textContent = `Lambert 规划失败: ${error instanceof Error ? error.message : String(error)}`;
+    applyMissionDocumentToUi(missionSession.document);
+    setPlanStatus(`任务规划失败: ${error instanceof Error ? error.message : String(error)}`, true);
   }
 });
 
 clearPlanButton.addEventListener("click", () => {
+  if (maneuverNodes.length === 0) {
+    return;
+  }
   maneuverNodes = [];
-  syncPlannedCommandsFromNodes();
-  scheduleManeuverVisualRefresh();
-  requestPrediction();
-  planStatus.textContent = "已清空计划机动";
+  clearSolvedMissionArtifacts();
+  applyNodeMutation("已清空计划机动；可通过撤销恢复");
+});
+
+addManeuverNodeButton.addEventListener("click", () => {
+  const mission = missionSession.document;
+  const missionStart = mission.epoch.ttSecondsSinceJ2000;
+  const missionEnd = missionStart + mission.propagation.horizonSeconds;
+  const candidateTime = Math.max(simState.ttSecondsSinceJ2000 + DAY_SECONDS, missionStart + DAY_SECONDS);
+  const startTime = clamp(candidateTime, missionStart, missionEnd);
+  const id = `node-${nextNodeId}`;
+  nextNodeId += 1;
+  maneuverNodes.push({
+    id,
+    label: `TCM-${nextNodeId - 1}`,
+    source: "lambert",
+    startTime,
+    magnitude: 10,
+    ispSeconds: mission.spacecraft.ispSeconds,
+    directionInertial: normalizeManeuverDirection(simState.spacecraft.velocity),
+    style: { anchorColor: 0xff72cf, handleColor: 0x93f9ff }
+  });
+  maneuverNodes.sort((left, right) => left.startTime - right.startTime);
+  selectedNodeId = id;
+  applyNodeMutation("已新增 10 m/s 轨道修正节点");
+});
+
+maneuverInspector.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const node = selectedNodeId === null ? undefined : findNodeById(selectedNodeId);
+  if (node === undefined) {
+    return;
+  }
+
+  try {
+    const startTime = resolveTtSecondsFromDatetimeLocalInput(nodeTimeInput.value, node.startTime, "节点时刻");
+    const mission = missionSession.document;
+    const missionEnd = mission.epoch.ttSecondsSinceJ2000 + mission.propagation.horizonSeconds;
+    if (startTime < mission.epoch.ttSecondsSinceJ2000 || startTime > missionEnd) {
+      throw new Error("节点时刻必须位于任务传播区间内");
+    }
+    if (node.id === "earth-injection" && !isManeuverAtMissionEpoch(startTime, mission.epoch.ttSecondsSinceJ2000)) {
+      throw new Error("地球逃逸注入必须保持在任务 Epoch；请修改 Epoch 后重新生成方案");
+    }
+    const magnitudeMetersPerSecond = readFiniteInput(nodeDeltaVInput, "节点 Δv");
+    const ispSeconds = readFiniteInput(nodeIspInput, "节点比冲");
+    if (magnitudeMetersPerSecond < 0 || magnitudeMetersPerSecond > MAX_NODE_DELTA_V) {
+      throw new Error(`节点 Δv 必须在 0–${MAX_NODE_DELTA_V} m/s 之间`);
+    }
+    if (ispSeconds <= 0) {
+      throw new Error("节点比冲必须大于 0");
+    }
+    node.startTime = startTime;
+    node.magnitude = magnitudeMetersPerSecond;
+    node.ispSeconds = ispSeconds;
+    node.directionInertial = normalizeManeuverDirection({
+      x: readFiniteInput(nodeDirectionX, "方向 X"),
+      y: readFiniteInput(nodeDirectionY, "方向 Y"),
+      z: readFiniteInput(nodeDirectionZ, "方向 Z")
+    });
+    maneuverNodes.sort((left, right) => left.startTime - right.startTime);
+    applyNodeMutation(`${node.label} 的数值参数已更新`);
+  } catch (error) {
+    setPlanStatus(error instanceof Error ? error.message : String(error), true);
+  }
+});
+
+deleteManeuverNodeButton.addEventListener("click", () => {
+  if (selectedNodeId === null) {
+    return;
+  }
+  const deletedNode = findNodeById(selectedNodeId);
+  maneuverNodes = maneuverNodes.filter((node) => node.id !== selectedNodeId);
+  selectedNodeId = null;
+  if (deletedNode?.id === "earth-injection") {
+    clearSolvedMissionArtifacts();
+  }
+  applyNodeMutation(`${deletedNode?.label ?? "机动节点"} 已删除`);
+});
+
+newMissionButton.addEventListener("click", () => {
+  missionSession.replace(createDefaultMissionDocument());
+  lambertRetrograde.checked = false;
+  restoreSessionDocument();
+  setPlanStatus("已创建新的 Earth → Mars v0.2 任务");
+  showToast("新任务已创建，可使用撤销恢复上一份任务");
+});
+
+importMissionButton.addEventListener("click", () => importMissionInput.click());
+importMissionInput.addEventListener("change", () => {
+  const file = importMissionInput.files?.[0];
+  importMissionInput.value = "";
+  if (file === undefined) {
+    return;
+  }
+  if (file.size > MAX_MISSION_FILE_BYTES) {
+    const message = "任务文件不能超过 1 MB";
+    setPlanStatus(`导入失败: ${message}`, true);
+    showToast(`导入失败: ${message}`, true);
+    return;
+  }
+  void file
+    .text()
+    .then((contents) => {
+      const imported = parseMissionDocumentJson(contents);
+      if (imported.departure.bodyId !== "earth" || imported.arrival.bodyId !== "mars") {
+        throw new Error("Mission Workbench v0.2 当前仅支持 Earth → Mars 任务文档");
+      }
+      // Recreate any persisted generated plan before replacing the live
+      // session so a planning failure cannot leave a half-applied import.
+      recreatePersistedEarthMarsPlan(imported);
+      missionSession.replace(imported);
+      restoreSessionDocument();
+      setPlanStatus(`已导入 ${imported.name}`);
+      showToast(`已导入 ${imported.name}`);
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      setPlanStatus(`导入失败: ${message}`, true);
+      showToast(`导入失败: ${message}`, true);
+    });
+});
+
+exportMissionButton.addEventListener("click", () => {
+  try {
+    updateMissionDocumentFromUi(true);
+    const encoded = encodeMissionDocument(missionSession.document);
+    const blobUrl = URL.createObjectURL(new Blob([encoded], { type: "application/json" }));
+    const link = document.createElement("a");
+    const safeName = missionSession.document.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    link.href = blobUrl;
+    link.download = `${safeName || "sparks-mission"}.json`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0);
+    showToast("任务 JSON 已导出");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    setPlanStatus(`导出失败: ${message}`, true);
+    showToast(`导出失败: ${message}`, true);
+  }
+});
+
+function undoMissionChange(): void {
+  if (!missionSession.undo()) {
+    return;
+  }
+  restoreSessionDocument();
+  setPlanStatus("已撤销上一步任务修改");
+}
+
+function redoMissionChange(): void {
+  if (!missionSession.redo()) {
+    return;
+  }
+  restoreSessionDocument();
+  setPlanStatus("已重做任务修改");
+}
+
+undoButton.addEventListener("click", undoMissionChange);
+redoButton.addEventListener("click", redoMissionChange);
+
+window.addEventListener("keydown", (event) => {
+  const modifier = event.metaKey || event.ctrlKey;
+  if (!modifier || event.key.toLowerCase() !== "z") {
+    return;
+  }
+  const target = event.target;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  ) {
+    return;
+  }
+  event.preventDefault();
+  if (event.shiftKey) {
+    redoMissionChange();
+  } else {
+    undoMissionChange();
+  }
+});
+
+missionTimeline.addEventListener("input", () => {
+  const mission = missionSession.document;
+  const fraction = Number.parseFloat(missionTimeline.value) / Number.parseFloat(missionTimeline.max);
+  timelineCurrentLabel.textContent = formatMissionElapsed(fraction * mission.propagation.horizonSeconds);
+});
+
+missionTimeline.addEventListener("change", () => {
+  const mission = missionSession.document;
+  const fraction = Number.parseFloat(missionTimeline.value) / Number.parseFloat(missionTimeline.max);
+  const targetTime = mission.epoch.ttSecondsSinceJ2000 + fraction * mission.propagation.horizonSeconds;
+  running = false;
+  playPauseButton.textContent = "▶";
+  playPauseButton.setAttribute("aria-label", "继续仿真");
+  requestTimelineSeek(targetTime);
 });
 
 manualAccel.addEventListener("input", refreshManualReadouts);
 manualAngle.addEventListener("input", refreshManualReadouts);
 manualBurnEnabled.addEventListener("change", () => {
-  requestPrediction();
+  setPlanStatus(
+    manualBurnEnabled.checked
+      ? "手动推进已启用：仅影响当前实时沙盒，不进入后台预测、任务文档或时间线"
+      : "手动推进已关闭"
+  );
 });
 lambertDays.addEventListener("input", () => {
+  transferDaysInput.value = lambertDays.value;
   refreshLambertReadouts();
-  requestPrediction();
 });
-lambertRetrograde.addEventListener("change", refreshLambertReadouts);
+lambertDays.addEventListener("change", () => commitParameterChange(true));
+transferDaysInput.addEventListener("input", () => {
+  const numericValue = Number.parseFloat(transferDaysInput.value);
+  if (Number.isFinite(numericValue)) {
+    lambertDays.value = String(clamp(numericValue, Number(lambertDays.min), Number(lambertDays.max)));
+    refreshLambertReadouts();
+  }
+});
+transferDaysInput.addEventListener("change", () => commitParameterChange(true));
+lambertRetrograde.addEventListener("change", () => {
+  refreshLambertReadouts();
+  commitParameterChange(true);
+});
+
+for (const input of [epochInput, departureAltitudeInput, arrivalAltitudeInput, ispInput]) {
+  input.addEventListener("change", () => commitParameterChange(true));
+}
+for (const input of [missionNameInput, wetMassInput, dryMassInput]) {
+  input.addEventListener("change", () => commitParameterChange(false));
+}
 
 window.addEventListener("resize", () => {
   updateViewportSize();
 });
 
-epochInput.value = toDatetimeLocalValue(ttSecondsSinceJ2000ToUtcDate(simState.ttSecondsSinceJ2000));
+applyMissionDocumentToUi(missionSession.document);
 refreshManualReadouts();
 refreshLambertReadouts();
 updateViewportSize();
 refreshBodyOrbits();
-scheduleManeuverVisualRefresh();
-requestPrediction();
+restoreSessionDocument();
 refreshBodyMeshes();
 updateTelemetry();
+updateTimelineReadout();
 requestAnimationFrame(animationFrame);
